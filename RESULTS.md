@@ -1,9 +1,30 @@
 # RESULTS.md — `sweepwt`
 
 - **Blood toolchain**: `blood 0.0.23` (Windows x86-64 `#5451f8f8`; Linux x86-64 `#304e45c1`, Ubuntu clang 18.1.3)
-- **Lines of code**: `4,332` Blood LOC + `1,042` C FFI LOC (`native/platform_win.c` 976, `native/platform_linux.c` 66) = `5,374` total LOC (plus scripts/tests).
+- **Optimization branch (`opt`)**: `before = 2577f87`, `after = a8d24f0`, structured benchmark data in [`bench/opt.json`](bench/opt.json).
 
-## 1. Windows x86-64 Scan Optimization (`hl_prof` Hard-Link Profile)
+## 0. Optimization Round Summary (`2577f87` -> `a8d24f0`)
+
+| Task | Machine | Threads | `old` (median) | `before` (median) | `after` (median) | Speedup vs `before` | Equal Output |
+|---|---|---:|---:|---:|---:|---:|:---:|
+| Full worktrees scan (11.36M entries) | desktop-win11-x64 | 4 | — | `>=600,000 ms` (partial) | **`228,440 ms`** (complete) | `>2.63x` (completes!) | n/a (`before` partial) |
+| Real subfolder scan (149k entries, warm) | desktop-win11-x64 | 4 | `875.4 ms` (`os.scandir`, no `nlink`) | `1,049.9 ms` | **`967.3 ms`** | `1.09x` | Yes |
+| Synthetic hard-link scan (27k, warm) | desktop-win11-x64 | 4 | `1,206.5 ms` (`ref_scan.py`) | `120.7 ms` | `135.8 ms` | `0.89x` (Bloom alloc overhead) | Yes |
+| Full worktrees `--check-remote` (164 wts) | desktop-win11-x64 | 4 | — | `68,060 ms` (`56.3–79.8 s`) | **`30,465 ms`** (`28.45–32.48 s`) | **`2.23x`** (`28.45 s` warm) | Yes (`0/164` diffs) |
+| Real worktrees group (32 wts, 880 sub) | desktop-win11-x64 | 4 | `30,888.1 ms` (seq git) | `15,490.3 ms` | **`5,443.6 ms`** | **`2.85x`** (`5.67x` vs `old`) | Yes |
+| Linux scan warm (128k entries) | sandbox-ubuntu24-4vcpu | 4 | `79.1 ms` (`gdu 6.0.0`; `dust 1.1.1`: `118.2 ms`) | `51.5 ms` | `51.4 ms` | `1.00x` (within noise) | Yes |
+| Linux worktrees (40 wts, 120 sub) | sandbox-ubuntu24-4vcpu | 4 | `557.5 ms` (seq git) | `179.5 ms` | **`114.6 ms`** | **`1.57x`** (`4.86x` vs `old`) | Yes |
+
+### Profiling Root Causes & What Worked
+- **Windows cold `scan` bottleneck**: Profiling on cold real worktrees showed that Windows `THREAD_MODE_BACKGROUND_BEGIN` (`IoPriorityVeryLow = 0` + `MEMORY_PRIORITY_VERY_LOW`) throttled cold NTFS MFT reads to ~2,167 files/s (~20x slower), and even `NtSetInformationThread(ThreadIoPriority, IoPriorityLow = 1)` still throttled cold MFT reads by 5.5–11.6x under Storport. Switching Windows low-priority mode to `THREAD_PRIORITY_BELOW_NORMAL` (CPU priority only), moving `NtQueryInformationByName(FileStatInformation)` inline inside C `sweepwt_win_dir_read_chunk_ex` backed by a 2 MB atomic hard-link Bloom filter (avoiding per-file FFI, UTF-8 round-trips, and `HardlinkTable` mutex locks on `nlink == 1` files), and bumping directory buffers to 256 KB enabled the full **11,364,385-entry** (`4,282,911` unique + `7,081,474` deduped hard links, `1,362,505` dirs, `4,061` artifacts, `18.87 GB` reclaimable + `17.55 GB` shared hard links) scan of `D:/worktrees` to **complete in `225.5 s` (`rc=0`, `timed_out=false`)**.
+- **Windows & Linux `worktrees` bottleneck**: Profiling showed single-threaded `discover_worktrees` took `~25–40 s` walking 383,878 dirs / 2.48M files, parent `git status --ignore-submodules=none` spawned child git processes inside all 880 submodules of one repo group (`492 ms/wt` vs `66.7 ms/wt` with `--ignore-submodules=dirty`), unpushed no-upstream linked worktrees ran `git rev-list` twice per worktree, and `git log -1` ran 164 separate times. Parallelizing discovery with native UTF-16 `sweepwt_win_dir_read_wt`, switching parent status to `--ignore-submodules=dirty` (Step 11 audits every submodule after RCE config checks whenever a parent is not already unsaved), preloading `refs/stash` + branch commit timestamps + remote tips once per `common_dir` via `git for-each-ref`, caching exact OID unpushed counts, scheduling main repos first, and zero-alloc `parse_ls_files_v_stage` cut full 164-worktree `--check-remote` time to **`28.45 s` warm (`30.47 s` 2-run interleaved median vs `68.06 s` before)** with `0/164` classification differences.
+- **What did not help**:
+  - `NtSetInformationThread(ThreadIoPriority = 22, IoPriorityLow = 1)` still starved cold NTFS MFT reads by 5.5–11.6x (removed).
+  - MFT-order `FileId` sorting before `NtQueryInformationByName` on cold worktrees gave no consistent gain (`20.3k/s` vs `20–40k/s` unsorted; not added).
+  - The 2 MB Bloom filter + 256 KB buffer adds ~15 ms startup page-fault cost on tiny warm synthetic trees (`120.7 ms` -> `135.8 ms` on 27k entries) while delivering a massive win on multi-million-file trees.
+  - Linux warm `scan` (`51.5 ms` -> `51.4 ms`) is `statx`-bound and unchanged within noise.
+
+## 1. Prior Windows x86-64 Scan Optimization (`hl_prof` Hard-Link Profile)
 
 Generated pnpm-style hard-link corpus: **27,010 file entries** (`12,010` unique files + `15,000` hard links across shared store + artifacts). Warm cache, 5 runs each:
 

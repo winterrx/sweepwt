@@ -1,0 +1,184 @@
+{
+  "tool": "sweepwt",
+  "before": "2577f87",
+  "after": "a8d24f0",
+  "rows": [
+    {
+      "task": "Full worktrees scan (11.36M entries)",
+      "unit": "ms",
+      "machine": "desktop-win11-x64",
+      "threads": 4,
+      "old": null,
+      "before": {
+        "median": 600000.0,
+        "min": 600000.0,
+        "max": 600000.0,
+        "runs": 1
+      },
+      "after": {
+        "median": 228440.0,
+        "min": 228440.0,
+        "max": 228440.0,
+        "runs": 1
+      },
+      "equal_output": false,
+      "note": "Real D:/worktrees (4,282,911 unique files + 7,081,474 hard links, 1,362,505 dirs, 4,061 artifacts). before is a lower limit (hit 600s timeout and returned partial); after completed (rc=0, timed_out=false, elapsed_ms=225517). equal_output=false only because before was partial; see subfolder row for full-output equality."
+    },
+    {
+      "task": "Real subfolder scan (149k entries)",
+      "unit": "ms",
+      "machine": "desktop-win11-x64",
+      "threads": 4,
+      "old": {
+        "name": "python os.scandir",
+        "median": 875.4,
+        "min": 850.1,
+        "max": 882.1,
+        "runs": 3
+      },
+      "before": {
+        "median": 1049.9,
+        "min": 1011.3,
+        "max": 1095.1,
+        "runs": 5
+      },
+      "after": {
+        "median": 967.3,
+        "min": 885.8,
+        "max": 1035.6,
+        "runs": 5
+      },
+      "equal_output": true,
+      "note": "Warm cache, real subfolder (99,291 unique + 49,621 hard links, 5 artifacts). old Python os.scandir reads directory entries only (no per-file nlink or allocated-size lookup); before and after do full NtQueryInformationByName nlink + exact allocated accounting and match JSON byte-for-byte. On cold worktrees, before ran at ~2.2k files/s under THREAD_MODE_BACKGROUND_BEGIN vs 8.2k-50k/s after."
+    },
+    {
+      "task": "Synthetic hard-link scan (27k entries)",
+      "unit": "ms",
+      "machine": "desktop-win11-x64",
+      "threads": 4,
+      "old": {
+        "name": "python ref_scan.py",
+        "median": 1206.5,
+        "min": 1167.5,
+        "max": 1303.2,
+        "runs": 5
+      },
+      "before": {
+        "median": 120.7,
+        "min": 116.3,
+        "max": 125.2,
+        "runs": 5
+      },
+      "after": {
+        "median": 135.8,
+        "min": 126.3,
+        "max": 138.5,
+        "runs": 5
+      },
+      "equal_output": true,
+      "note": "Warm cache, 12,010 unique + 15,000 hard links. Regression (+15.1 ms) on tiny warm trees comes from zeroing the 2 MB Bloom filter + 4x256 KB buffers on startup; plain Python os.scandir (no nlink/alloc) took 29.3 ms while fair python ref_scan.py (Win32 nlink+alloc) took 1206.5 ms."
+    },
+    {
+      "task": "Full worktrees check-remote (164 wts)",
+      "unit": "ms",
+      "machine": "desktop-win11-x64",
+      "threads": 4,
+      "old": null,
+      "before": {
+        "median": 68060.0,
+        "min": 56320.0,
+        "max": 79800.0,
+        "runs": 2
+      },
+      "after": {
+        "median": 30465.0,
+        "min": 28450.0,
+        "max": 32480.0,
+        "runs": 2
+      },
+      "equal_output": true,
+      "note": "Real D:/worktrees (164 top-level worktrees, 1,196 nested/submodules, --check-remote). 2 interleaved pairs (capped at <=4 total runs/version); warm run hit 28.45s (<30s target) vs 56.32s before (an earlier cold before run took 88.83s). 0/164 per-path classification differences."
+    },
+    {
+      "task": "Real worktrees group (32 wts, 880 sub)",
+      "unit": "ms",
+      "machine": "desktop-win11-x64",
+      "threads": 4,
+      "old": {
+        "name": "sequential git script",
+        "median": 30888.1,
+        "min": 28984.5,
+        "max": 31784.2,
+        "runs": 3
+      },
+      "before": {
+        "median": 15490.3,
+        "min": 15354.8,
+        "max": 16658.4,
+        "runs": 5
+      },
+      "after": {
+        "median": 5443.6,
+        "min": 4933.9,
+        "max": 5473.1,
+        "runs": 5
+      },
+      "equal_output": true,
+      "note": "Real subfolder with 32 top-level worktrees and 880 submodules (interleaved). Equal path, classification, last_commit_s, unpushed, and nested_count across all 32 entries."
+    },
+    {
+      "task": "Linux scan warm (128k entries)",
+      "unit": "ms",
+      "machine": "sandbox-ubuntu24-4vcpu",
+      "threads": 4,
+      "old": {
+        "name": "gdu 6.0.0",
+        "median": 79.1,
+        "min": 77.5,
+        "max": 90.3,
+        "runs": 7
+      },
+      "before": {
+        "median": 51.5,
+        "min": 49.1,
+        "max": 55.2,
+        "runs": 7
+      },
+      "after": {
+        "median": 51.4,
+        "min": 49.5,
+        "max": 55.2,
+        "runs": 7
+      },
+      "equal_output": true,
+      "note": "80 generated projects (100,520 unique + 28,000 hard links, 320 artifacts), 7 interleaved runs. dust 1.1.1 on the same runs took median 118.2 ms (109.0..131.0 ms). Warm Linux scan is statx-bound and unchanged within noise."
+    },
+    {
+      "task": "Linux worktrees (40 wts, 120 sub)",
+      "unit": "ms",
+      "machine": "sandbox-ubuntu24-4vcpu",
+      "threads": 4,
+      "old": {
+        "name": "sequential git script",
+        "median": 557.5,
+        "min": 473.1,
+        "max": 712.5,
+        "runs": 7
+      },
+      "before": {
+        "median": 179.5,
+        "min": 173.7,
+        "max": 206.3,
+        "runs": 7
+      },
+      "after": {
+        "median": 114.6,
+        "min": 107.0,
+        "max": 140.8,
+        "runs": 7
+      },
+      "equal_output": true,
+      "note": "40 top-level worktrees + 120 submodules (85% dirty, 15% clean), 7 interleaved runs. Equal path, classification, last_commit_s, unpushed, and nested_count."
+    }
+  ]
+}
