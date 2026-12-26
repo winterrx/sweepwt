@@ -28,6 +28,7 @@ jobs:
       - run: python3 tests/new_checks.py "$RUNNER_TEMP/new" ./sweepwt
       - name: No code of a scanned repository runs
         run: |
+          set -o pipefail
           python3 tests/rce.py "$RUNNER_TEMP/rce" ./sweepwt | tee rce.txt
           grep -q "executed: False" rce.txt
           if grep "executed: True" rce.txt; then exit 1; fi
