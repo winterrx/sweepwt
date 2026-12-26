@@ -76,7 +76,7 @@ A directory is reported as a reclaimable artifact **only** when a marker proves 
    - Counted in `access_denied_count` AND recorded in `access_denied_paths` (shown explicitly in text and JSON output, never silently dropped).
 7. **Low I/O priority & bounded concurrency**:
    - Default 4 threads (`--threads N`).
-   - Windows worker threads enable `THREAD_MODE_BACKGROUND_BEGIN` via `SetThreadPriority`.
+   - Windows worker threads use `THREAD_PRIORITY_BELOW_NORMAL` (CPU priority only). `THREAD_MODE_BACKGROUND_BEGIN` made cold scans about 20 times slower.
    - Linux process/workers request `IOPRIO_CLASS_IDLE` (fallback `IOPRIO_CLASS_BE`, level 7) via `SYS_ioprio_set`.
 
 ## 6. Worktree Classification Rules

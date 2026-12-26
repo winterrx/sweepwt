@@ -1,7 +1,7 @@
 {
   "tool": "sweepwt",
-  "before": "2577f87",
-  "after": "a8d24f0",
+  "before": "296c201",
+  "after": "2aa7619",
   "rows": [
     {
       "task": "Full worktrees scan (11.36M entries)",

@@ -25,9 +25,11 @@ Version 1 has **no delete, move, or clean operation** (not even behind a flag). 
 - Never opens regular file data during `scan` and never hydrates OneDrive / cloud placeholders (`FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN`, `RECALL_ON_DATA_ACCESS` -> counted as cloud placeholders with `allocated_bytes = 0`).
 - On Windows, handles long paths (> 260 chars), trailing dots/spaces and reserved names (`x.`, `y `, `nul`), NTFS LZNT1 (`compact /c`), WOF (`compact /c /exe:*`), sparse files, and stale hard-link sizes via `NtQueryDirectoryFile` + hard-link `FileId` fast-path dedup + single-syscall `NtQueryInformationByName(FileStatInformation)` (with `NtOpenFile` fallback) + `GetCompressedFileSizeW`.
 - Directory read errors are counted and reported as partial (exit 3), never silently treated as EOF.
-- Low I/O priority by default (`THREAD_MODE_BACKGROUND_BEGIN` on Windows, `IOPRIO_CLASS_IDLE`/`BE` on Linux) and default 4 threads.
+- Low priority by default: lower CPU priority on Windows (`THREAD_PRIORITY_BELOW_NORMAL`, normal disk priority), idle disk priority on Linux (`IOPRIO_CLASS_IDLE`/`BE`). Default 4 threads. `--no-low-prio` turns it off.
 
 ## How to build
+
+Blood is a young language, so the exact compiler version matters: https://github.com/anomalyco/blood/releases/tag/v0.0.23.
 
 Requires Blood 0.0.23 and Clang 16+ (plus MSVC Build Tools / Windows SDK on Windows).
 
@@ -43,7 +45,7 @@ blood build -o sweepwt.exe    # Windows x86-64
 
 ```sh
 sweepwt scan /path/to/worktrees
-sweepwt scan --json --threads 2 --timeout-s 60 --top 50 D:/worktrees
+sweepwt scan --json --threads 2 --timeout-s 60 --top 50 D:\worktrees
 sweepwt worktrees --threads 3 /path/to/worktrees
 sweepwt worktrees --json --check-remote /path/to/worktrees
 ```
