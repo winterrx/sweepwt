@@ -1,0 +1,97 @@
+namespace sweepwt
+
+@derive(Copy, Eq)
+pub struct FileKey {
+    pub dev: u64
+    pub ino_lo: u64
+    pub ino_hi: u64
+}
+
+impl std.SipHash for FileKey {
+    fn sip_hash(x: FileKey, key: std.crypto.SipKey) -> u64 {
+        let h0 = key.hash13_le(x.ino_lo, 8)
+        let h1 = key.hash13_le(x.dev ^ h0, 8)
+        if x.ino_hi == 0 {
+            h1
+        } else {
+            key.hash13_le(x.ino_hi ^ h1, 8)
+        }
+    }
+}
+
+/// Sharded SipHash-keyed hardlink deduplication table (8 shards).
+/// Keeps lock contention low across worker threads while protecting against hash collisions.
+pub linear struct InodeTable {
+    priv s0: std.sync.Mutex<std.SecureMap<FileKey, u8>>
+    priv s1: std.sync.Mutex<std.SecureMap<FileKey, u8>>
+    priv s2: std.sync.Mutex<std.SecureMap<FileKey, u8>>
+    priv s3: std.sync.Mutex<std.SecureMap<FileKey, u8>>
+    priv s4: std.sync.Mutex<std.SecureMap<FileKey, u8>>
+    priv s5: std.sync.Mutex<std.SecureMap<FileKey, u8>>
+    priv s6: std.sync.Mutex<std.SecureMap<FileKey, u8>>
+    priv s7: std.sync.Mutex<std.SecureMap<FileKey, u8>>
+}
+
+pub fn InodeTable.new() -> InodeTable needs { std.sys.Random } fails { std.sys.IoError } {
+    InodeTable {
+        s0: std.sync.Mutex.new(std.SecureMap.with_capacity<FileKey, u8>(1024)?),
+        s1: std.sync.Mutex.new(std.SecureMap.with_capacity<FileKey, u8>(1024)?),
+        s2: std.sync.Mutex.new(std.SecureMap.with_capacity<FileKey, u8>(1024)?),
+        s3: std.sync.Mutex.new(std.SecureMap.with_capacity<FileKey, u8>(1024)?),
+        s4: std.sync.Mutex.new(std.SecureMap.with_capacity<FileKey, u8>(1024)?),
+        s5: std.sync.Mutex.new(std.SecureMap.with_capacity<FileKey, u8>(1024)?),
+        s6: std.sync.Mutex.new(std.SecureMap.with_capacity<FileKey, u8>(1024)?),
+        s7: std.sync.Mutex.new(std.SecureMap.with_capacity<FileKey, u8>(1024)?),
+    }
+}
+
+priv fn check_and_insert_shard(m: view std.sync.Mutex<std.SecureMap<FileKey, u8>>, k: FileKey) -> bool {
+    m.with { mut tbl =>
+        if tbl.contains(k) {
+            false
+        } else {
+            tbl.insert(k, 1u8)
+            true
+        }
+    }
+}
+
+/// Returns `true` if `k` is seen for the first time, `false` if it is a duplicate hard link.
+pub fn InodeTable.claim(t: InodeTable, k: FileKey) -> bool {
+    let shard = (k.ino_lo ^ (k.ino_lo >> 16) ^ k.dev) & 7
+    match shard {
+        0 => check_and_insert_shard(t.s0, k),
+        1 => check_and_insert_shard(t.s1, k),
+        2 => check_and_insert_shard(t.s2, k),
+        3 => check_and_insert_shard(t.s3, k),
+        4 => check_and_insert_shard(t.s4, k),
+        5 => check_and_insert_shard(t.s5, k),
+        6 => check_and_insert_shard(t.s6, k),
+        _ => check_and_insert_shard(t.s7, k),
+    }
+}
+
+pub fn InodeTable.close(move t: InodeTable) {
+    let InodeTable { s0, s1, s2, s3, s4, s5, s6, s7 } = t
+    let _ = std.sync.Mutex.into_inner(move s0)
+    let _ = std.sync.Mutex.into_inner(move s1)
+    let _ = std.sync.Mutex.into_inner(move s2)
+    let _ = std.sync.Mutex.into_inner(move s3)
+    let _ = std.sync.Mutex.into_inner(move s4)
+    let _ = std.sync.Mutex.into_inner(move s5)
+    let _ = std.sync.Mutex.into_inner(move s6)
+    let _ = std.sync.Mutex.into_inner(move s7)
+}
+
+test "inode table deduplicates hard links" {
+    provide { std.sys.Host } {
+        let tbl = InodeTable.new()?
+        defer InodeTable.close(move tbl)
+        let k1 = FileKey { dev: 1, ino_lo: 42, ino_hi: 0 }
+        let k2 = FileKey { dev: 2, ino_lo: 42, ino_hi: 0 }
+        assert tbl.claim(k1)
+        assert !tbl.claim(k1)
+        assert tbl.claim(k2)
+        assert !tbl.claim(k2)
+    }
+}

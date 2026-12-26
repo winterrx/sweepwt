@@ -1,0 +1,526 @@
+namespace sweepwt
+
+pub struct ParsedGitStatus {
+    pub head_oid: str
+    pub branch: str
+    pub has_upstream: bool
+    pub ahead: i64
+    pub behind: i64
+    pub uncommitted: u64
+    pub untracked: u64
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+        let s: view str = line[0..(line.len() - 1)]
+        s.to_owned()
+    } else {
+        line.clone()
+    }
+}
+
+/// Parses `git status --porcelain=v2 --branch --untracked-files=normal` output.
+/// Returns `.None` if mandatory branch headers are missing or malformed.
+pub fn parse_git_status_v2(raw: str) -> Option<ParsedGitStatus> {
+    let lines = raw.lines()
+    let has_oid = false
+    let has_head = false
+    let head_oid = ""
+    let branch = ""
+    let has_upstream = false
+    let has_ab = false
+    let ahead: i64 = -1
+    let behind: i64 = -1
+    let uncommitted: u64 = 0
+    let untracked: u64 = 0
+
+    for raw_line in lines {
+        let line = strip_cr(raw_line)
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("# branch.oid ") {
+            let tail: view str = line[13..]
+            head_oid = tail.trim()
+            if head_oid.is_empty() {
+                return .None
+            }
+            has_oid = true
+            continue
+        }
+        if line.starts_with("# branch.head ") {
+            let tail: view str = line[14..]
+            branch = tail.trim()
+            if branch.is_empty() {
+                return .None
+            }
+            has_head = true
+            continue
+        }
+        if line.starts_with("# branch.upstream ") {
+            let tail: view str = line[18..]
+            if !tail.trim().is_empty() {
+                has_upstream = true
+            }
+            continue
+        }
+        if line.starts_with("# branch.ab ") {
+            let tail: view str = line[12..]
+            let parts = tail.trim().split(" ")
+            if parts.len() != 2 {
+                return .None
+            }
+            let p0 = parts[0]
+            let p1 = parts[1]
+            if !p0.starts_with("+") || !p1.starts_with("-") {
+                return .None
+            }
+            let a_str: view str = p0[1..]
+            let b_str: view str = p1[1..]
+            let a_opt: Option<u64> = try std.num.parse_u64(a_str.to_owned())
+            let b_opt: Option<u64> = try std.num.parse_u64(b_str.to_owned())
+            match a_opt {
+                .Some(v) => { ahead = v.to_i64() },
+                .None => { return .None },
+            }
+            match b_opt {
+                .Some(v) => { behind = v.to_i64() },
+                .None => { return .None },
+            }
+            has_ab = true
+            continue
+        }
+        if line.starts_with("# ") {
+            continue
+        }
+        let first = line.byte(0)
+        if first == '1' || first == '2' || first == 'u' {
+            uncommitted += 1
+        } else if first == '?' {
+            untracked += 1
+        } else if first == '!' {
+            continue
+        } else {
+            return .None
+        }
+    }
+
+    if !has_oid || !has_head {
+        return .None
+    }
+    if has_upstream && !has_ab {
+        return .None
+    }
+    .Some(ParsedGitStatus {
+        head_oid,
+        branch,
+        has_upstream,
+        ahead,
+        behind,
+        uncommitted,
+        untracked,
+    })
+}
+
+/// Conservative worktree classification.
+/// Never returns `"safe-looking"` when any git fact is missing or ambiguous.
+pub fn classify_worktree(
+    status_ok: bool,
+    parsed: Option<ParsedGitStatus>,
+    last_commit_s: i64,
+    fallback_unpushed: i64,
+    err_reason: str,
+) -> (str, str, i64) {
+    if !status_ok {
+        let why = if err_reason.is_empty() { "git status failed" } else { err_reason }
+        return ("unknown", why.clone(), -1)
+    }
+    let .Some(st) = parsed else {
+        return ("unknown", "unparseable git status output", -1)
+    }
+
+    let unpushed: i64 = if st.has_upstream {
+        st.ahead
+    } else if fallback_unpushed >= 0 {
+        fallback_unpushed
+    } else {
+        -1
+    }
+
+    if st.uncommitted > 0 || st.untracked > 0 || unpushed > 0 {
+        let reasons: Vec<str> = []
+        if st.uncommitted > 0 {
+            reasons.push("${st.uncommitted} uncommitted")
+        }
+        if st.untracked > 0 {
+            reasons.push("${st.untracked} untracked")
+        }
+        if unpushed > 0 {
+            reasons.push("${unpushed} unpushed")
+        }
+        return ("has unsaved work", std.text.join(reasons, ", "), unpushed)
+    }
+
+    if st.head_oid == "(initial)" {
+        return ("unknown", "unborn branch (no commits)", unpushed)
+    }
+    if st.branch == "(detached)" {
+        return ("unknown", "detached HEAD", unpushed)
+    }
+    if !st.has_upstream {
+        return ("unknown", "no upstream tracking branch", unpushed)
+    }
+    if last_commit_s <= 0 {
+        return ("unknown", "last commit time unavailable", unpushed)
+    }
+    ("safe-looking", "clean and synced with upstream", 0)
+}
+
+priv fn run_git_cmd(wt_path: str, extra_args: [str]) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "--no-optional-locks",
+        "-c", "core.fsmonitor=false",
+        "-c", "gc.auto=0",
+        "-C", wt_path.clone(),
+    ]
+    for a in extra_args {
+        args.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: "git",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10_000_000_000,
+        raw_win_args: .None,
+    }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out {
+            return .Err("git command timed out")
+        }
+        .Ok(out)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            .Err("git failed: $msg")
+        },
+    }
+}
+
+priv fn exit_is_zero(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn inspect_single_worktree(wt_path: str) -> WorktreeEntry needs { std.sys.Process } {
+    let st_out_res = run_git_cmd(wt_path, ["status", "--porcelain=v2", "--branch", "--untracked-files=normal"])
+    let st_out = match st_out_res {
+        .Ok(o) => o,
+        .Err(msg) => {
+            return WorktreeEntry {
+                path: wt_path.clone(),
+                branch: "",
+                head_oid: "",
+                last_commit_s: 0,
+                uncommitted: 0,
+                untracked: 0,
+                unpushed: -1,
+                has_upstream: false,
+                classification: "unknown",
+                reason: msg,
+            }
+        },
+    }
+
+    if !exit_is_zero(st_out.status) {
+        return WorktreeEntry {
+            path: wt_path.clone(),
+            branch: "",
+            head_oid: "",
+            last_commit_s: 0,
+            uncommitted: 0,
+            untracked: 0,
+            unpushed: -1,
+            has_upstream: false,
+            classification: "unknown",
+            reason: "git status exited non-zero",
+        }
+    }
+
+    let parsed = parse_git_status_v2(st_out.stdout)
+    let branch = ""
+    let head_oid = ""
+    let has_upstream = false
+    let uncommitted: u64 = 0
+    let untracked: u64 = 0
+    let need_rev_list = false
+
+    if parsed is .Some(ps) {
+        branch = ps.branch.clone()
+        head_oid = ps.head_oid.clone()
+        has_upstream = ps.has_upstream
+        uncommitted = ps.uncommitted
+        untracked = ps.untracked
+        if !ps.has_upstream && ps.head_oid != "(initial)" {
+            need_rev_list = true
+        }
+    }
+
+    // Fetch last commit timestamp
+    let last_commit_s: i64 = 0
+    if head_oid != "(initial)" {
+        let log_res = run_git_cmd(wt_path, ["log", "-1", "--format=%ct"])
+        if log_res is .Ok(lo) && exit_is_zero(lo.status) {
+            let trimmed = lo.stdout.trim()
+            if !trimmed.is_empty() {
+                let ts_opt: Option<i64> = try std.num.parse_i64(trimmed)
+                if ts_opt is .Some(ts) {
+                    last_commit_s = ts
+                }
+            }
+        }
+    }
+
+    // If no upstream is configured, check if HEAD has commits not on any remote
+    let fallback_unpushed: i64 = -1
+    if need_rev_list {
+        let rl_res = run_git_cmd(wt_path, ["rev-list", "--count", "HEAD", "--not", "--remotes"])
+        if rl_res is .Ok(rlo) && exit_is_zero(rlo.status) {
+            let trimmed = rlo.stdout.trim()
+            let cnt_opt: Option<u64> = try std.num.parse_u64(trimmed)
+            if cnt_opt is .Some(cnt) {
+                fallback_unpushed = cnt.to_i64()
+            }
+        }
+    }
+
+    let (cls, reason, unpushed) = classify_worktree(true, parsed, last_commit_s, fallback_unpushed, "")
+    WorktreeEntry {
+        path: wt_path.clone(),
+        branch,
+        head_oid,
+        last_commit_s,
+        uncommitted,
+        untracked,
+        unpushed,
+        has_upstream,
+        classification: cls,
+        reason,
+    }
+}
+
+priv fn should_skip_worktree_subdir(name: str, ci: bool) -> bool {
+    eq_name(name, ".git", ci)
+        || eq_name(name, "node_modules", ci)
+        || eq_name(name, "target", ci)
+        || eq_name(name, ".next", ci)
+        || eq_name(name, ".venv", ci)
+        || eq_name(name, "venv", ci)
+        || eq_name(name, ".blood", ci)
+        || eq_name(name, "dist", ci)
+        || eq_name(name, "build", ci)
+        || eq_name(name, ".turbo", ci)
+        || eq_name(name, "__pycache__", ci)
+}
+
+priv struct WtDiscovery {
+    pub paths: Vec<str>
+    pub denied_count: u64
+    pub denied_paths: Vec<str>
+    pub timed_out: bool
+}
+
+priv fn discover_worktrees(roots: [str], deadline_ns: u64) -> WtDiscovery needs { std.sys.Fs } fails { CliError } {
+    let ci = std.os.windows()
+    let stack: Vec<(str, u64, u64)> = []
+    for r in roots {
+        let st = try {
+            std.sys.Fs.stat(r)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let msg = kind.message()
+                fail CliError { message: "cannot stat root '$r': $msg" }
+            },
+        }
+        if !(st.kind is .Dir) {
+            fail CliError { message: "root '$r' is not a directory" }
+        }
+        stack.push((r.clone(), st.dev, 0u64))
+    }
+
+    let found: Vec<str> = []
+    let denied_count: u64 = 0
+    let denied_paths: Vec<str> = []
+    let timed_out = false
+
+    while (try stack.pop()).ok() is .Some(item) {
+        if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let (dir_path, root_dev, depth) = item
+        let entries_res = try std.sys.Fs.list(dir_path)
+        let entries = match entries_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                match e.kind {
+                    .Denied => {
+                        denied_count += 1
+                        denied_paths.push(dir_path.clone())
+                    },
+                    .NotFound | .NotDir => {},
+                    _ => {
+                        denied_count += 1
+                        denied_paths.push(dir_path.clone())
+                    },
+                }
+                continue
+            },
+        }
+
+        let has_git = for e in entries {
+            if is_git_entry(e.name, ci) && (e.kind is .Dir || e.kind is .File) {
+                break true
+            }
+        } else {
+            false
+        }
+
+        if has_git {
+            found.push(dir_path.clone())
+            // Do not descend inside a discovered git worktree's build folders
+            continue
+        }
+
+        if depth >= MAX_DEPTH {
+            continue
+        }
+        for e in entries {
+            if !(e.kind is .Dir) { continue }
+            if should_skip_worktree_subdir(e.name, ci) { continue }
+            let child = join_child_path(dir_path, e.name)
+            let st_res = try std.sys.Fs.stat(child)
+            match st_res {
+                .Ok(st) => {
+                    if st.kind is .Symlink { continue }
+                    if !std.os.windows() && root_dev != 0 && st.dev != 0 && st.dev != root_dev {
+                        continue
+                    }
+                    stack.push((child, root_dev, depth + 1))
+                },
+                .Err(err) => {
+                    if err.kind is .Denied {
+                        denied_count += 1
+                        denied_paths.push(child)
+                    }
+                },
+            }
+        }
+    }
+
+    found.sort()
+    denied_paths.sort()
+    WtDiscovery { paths: found, denied_count, denied_paths, timed_out }
+}
+
+pub fn run_worktrees(opts: WorktreesOpts) -> WorktreeReport needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { CliError } {
+    let start_ns = std.perf.now_ns()
+    let deadline_ns: u64 = if opts.timeout_s > 0 { start_ns + opts.timeout_s * 1_000_000_000 } else { 0 }
+    let disc = discover_worktrees(opts.roots, deadline_ns)?
+
+    let timed_out_flag = std.sync.Atomic.new(if disc.timed_out { 1u64 } else { 0u64 })
+    let paths = disc.paths
+    let results = std.tasks.for_n_bounded(paths.len(), opts.threads) { idx =>
+        if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
+            timed_out_flag.store(1u64, .Relaxed)
+            WorktreeEntry {
+                path: paths[idx].clone(),
+                branch: "",
+                head_oid: "",
+                last_commit_s: 0,
+                uncommitted: 0,
+                untracked: 0,
+                unpushed: -1,
+                has_upstream: false,
+                classification: "unknown",
+                reason: "scan time budget reached",
+            }
+        } else {
+            inspect_single_worktree(paths[idx])
+        }
+    }
+
+    let safe_looking: u64 = 0
+    let has_unsaved: u64 = 0
+    let unknown: u64 = 0
+    for w in results {
+        if w.classification == "safe-looking" {
+            safe_looking += 1
+        } else if w.classification == "has unsaved work" {
+            has_unsaved += 1
+        } else {
+            unknown += 1
+        }
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000
+    WorktreeReport {
+        roots: opts.roots.clone(),
+        threads: opts.threads,
+        elapsed_ms,
+        timed_out: timed_out_flag.load(.Relaxed) != 0,
+        total_worktrees: results.len(),
+        safe_looking,
+        has_unsaved_work: has_unsaved,
+        unknown,
+        access_denied_count: disc.denied_count,
+        access_denied_paths: disc.denied_paths,
+        worktrees: results,
+    }
+}
+
+test "parse git status v2 clean synced crlf" {
+    let raw = "# branch.oid abc1234\r\n# branch.head main\r\n# branch.upstream origin/main\r\n# branch.ab +0 -2\r\n"
+    let parsed = parse_git_status_v2(raw)
+    assert parsed is .Some(st) && st.branch == "main" && st.has_upstream && st.ahead == 0 && st.behind == 2 && st.uncommitted == 0 && st.untracked == 0
+    let (cls, _reason, unpushed) = classify_worktree(true, parsed, 1700000000, -1, "")
+    assert cls == "safe-looking" && unpushed == 0
+}
+
+test "parse git status v2 dirty and untracked" {
+    let raw = "# branch.oid abc1234\n# branch.head feat/x\n# branch.upstream origin/feat/x\n# branch.ab +1 -0\n1 .M N... 100644 100644 100644 aaa bbb src/a.blood\n? untracked.txt\n"
+    let parsed = parse_git_status_v2(raw)
+    assert parsed is .Some(st) && st.uncommitted == 1 && st.untracked == 1 && st.ahead == 1
+    let (cls, _reason, unpushed) = classify_worktree(true, parsed, 1700000000, -1, "")
+    assert cls == "has unsaved work" && unpushed == 1
+}
+
+test "unclear git states never classify as safe-looking" {
+    // Detached HEAD
+    let raw_det = "# branch.oid abc1234\n# branch.head (detached)\n"
+    let (c1, _, _) = classify_worktree(true, parse_git_status_v2(raw_det), 1700000000, 0, "")
+    assert c1 == "unknown"
+
+    // No upstream and no extra commits -> still unknown
+    let raw_noup = "# branch.oid abc1234\n# branch.head local-only\n"
+    let (c2, _, _) = classify_worktree(true, parse_git_status_v2(raw_noup), 1700000000, 0, "")
+    assert c2 == "unknown"
+
+    // No upstream WITH unpushed commits -> has unsaved work
+    let (c3, _, u3) = classify_worktree(true, parse_git_status_v2(raw_noup), 1700000000, 2, "")
+    assert c3 == "has unsaved work" && u3 == 2
+
+    // Malformed / truncated status -> unknown
+    let (c4, _, _) = classify_worktree(true, parse_git_status_v2("garbage"), 1700000000, -1, "")
+    assert c4 == "unknown"
+
+    // Missing commit time -> unknown
+    let raw_ok = "# branch.oid abc1234\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +0 -0\n"
+    let (c5, _, _) = classify_worktree(true, parse_git_status_v2(raw_ok), 0, -1, "")
+    assert c5 == "unknown"
+}

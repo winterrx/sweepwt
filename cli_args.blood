@@ -1,0 +1,273 @@
+namespace sweepwt
+
+pub const MAX_ROOTS: u64 = 64
+pub const MAX_SCAN_THREADS: u64 = 64
+pub const MAX_WORKTREE_THREADS: u64 = 16
+pub const MAX_DEPTH: u64 = 256
+pub const DEFAULT_THREADS: u64 = 4
+pub const DEFAULT_TEXT_TOP: u64 = 20
+
+pub struct CliError {
+    pub message: str
+}
+
+pub struct ScanOpts {
+    pub roots: Vec<str>
+    pub json: bool = false
+    pub top: u64 = DEFAULT_TEXT_TOP
+    pub top_set: bool = false
+    pub threads: u64 = DEFAULT_THREADS
+    pub timeout_s: u64 = 0
+    pub low_prio: bool = true
+}
+
+pub struct WorktreesOpts {
+    pub roots: Vec<str>
+    pub json: bool = false
+    pub threads: u64 = DEFAULT_THREADS
+    pub timeout_s: u64 = 0
+}
+
+pub enum Command {
+    Scan(ScanOpts)
+    Worktrees(WorktreesOpts)
+    Help
+    Version
+}
+
+pub fn usage_text() -> str {
+    "sweepwt 0.1.0 - read-only disk and git worktree scanner\n\nUSAGE:\n  sweepwt scan [OPTIONS] <root>...\n  sweepwt worktrees [OPTIONS] <root>...\n\nSCAN OPTIONS:\n  --json              Output JSON report\n  --top N             Show top N artifacts (default 20 in text, 0=all in JSON)\n  --threads N, -j N   Worker threads 1..64 (default 4)\n  --timeout-s N       Soft time budget in seconds (0 = unlimited)\n  --no-low-prio       Disable low I/O priority\n\nWORKTREES OPTIONS:\n  --json              Output JSON report\n  --threads N, -j N   Max concurrent git processes 1..16 (default 4)\n  --timeout-s N       Soft time budget in seconds (0 = unlimited)\n\nGENERAL:\n  -h, --help          Show this help\n  -V, --version       Show version\n\nNOTE: Read-only tool. No delete, move, or clean operation exists.\n"
+}
+
+priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { CliError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail CliError { message: "empty integer value for $flag" }
+    }
+    try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail CliError { message: "invalid integer '$raw' for $flag" },
+        std.Overflow { .. } => fail CliError { message: "integer out of range '$raw' for $flag" },
+    }
+}
+
+priv fn validate_root_arg(raw: str) -> str fails { CliError } {
+    if raw.is_empty() {
+        fail CliError { message: "root path cannot be empty" }
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0 {
+            fail CliError { message: "root path contains NUL byte" }
+        }
+    }
+    raw.clone()
+}
+
+priv fn parse_scan_opts(args: [str], start: u64) -> Command fails { CliError } {
+    let opts: ScanOpts = ScanOpts { roots: [] }
+    let i: u64 = start
+    let positional_only = false
+    while i < args.len() {
+        let a = args[i]
+        if !positional_only && a == "--" {
+            positional_only = true
+            i += 1
+            continue
+        }
+        if !positional_only && (a == "-h" || a == "--help") {
+            return .Help
+        }
+        if !positional_only && a == "--json" {
+            opts.json = true
+            i += 1
+            continue
+        }
+        if !positional_only && a == "--no-low-prio" {
+            opts.low_prio = false
+            i += 1
+            continue
+        }
+        if !positional_only && a == "--top" {
+            if i + 1 >= args.len() {
+                fail CliError { message: "missing value for --top" }
+            }
+            opts.top = parse_u64_flag("--top", args[i + 1])?
+            opts.top_set = true
+            i += 2
+            continue
+        }
+        if !positional_only && a.starts_with("--top=") {
+            let tail: view str = a[6..]
+            opts.top = parse_u64_flag("--top", tail.to_owned())?
+            opts.top_set = true
+            i += 1
+            continue
+        }
+        if !positional_only && (a == "--threads" || a == "-j") {
+            if i + 1 >= args.len() {
+                fail CliError { message: "missing value for $a" }
+            }
+            let n = parse_u64_flag(a, args[i + 1])?
+            if n == 0 || n > MAX_SCAN_THREADS {
+                fail CliError { message: "--threads must be between 1 and $MAX_SCAN_THREADS" }
+            }
+            opts.threads = n
+            i += 2
+            continue
+        }
+        if !positional_only && a.starts_with("--threads=") {
+            let tail: view str = a[10..]
+            let n = parse_u64_flag("--threads", tail.to_owned())?
+            if n == 0 || n > MAX_SCAN_THREADS {
+                fail CliError { message: "--threads must be between 1 and $MAX_SCAN_THREADS" }
+            }
+            opts.threads = n
+            i += 1
+            continue
+        }
+        if !positional_only && a == "--timeout-s" {
+            if i + 1 >= args.len() {
+                fail CliError { message: "missing value for --timeout-s" }
+            }
+            opts.timeout_s = parse_u64_flag("--timeout-s", args[i + 1])?
+            i += 2
+            continue
+        }
+        if !positional_only && a.starts_with("--timeout-s=") {
+            let tail: view str = a[12..]
+            opts.timeout_s = parse_u64_flag("--timeout-s", tail.to_owned())?
+            i += 1
+            continue
+        }
+        if !positional_only && a.starts_with("-") {
+            fail CliError { message: "unknown flag '$a' for scan" }
+        }
+        if opts.roots.len() >= MAX_ROOTS {
+            fail CliError { message: "too many roots (maximum $MAX_ROOTS)" }
+        }
+        opts.roots.push(validate_root_arg(a)?)
+        i += 1
+    }
+    if opts.roots.is_empty() {
+        fail CliError { message: "scan requires at least one <root> path" }
+    }
+    if opts.json && !opts.top_set {
+        opts.top = 0
+    }
+    .Scan(move opts)
+}
+
+priv fn parse_worktrees_opts(args: [str], start: u64) -> Command fails { CliError } {
+    let opts: WorktreesOpts = WorktreesOpts { roots: [] }
+    let i: u64 = start
+    let positional_only = false
+    while i < args.len() {
+        let a = args[i]
+        if !positional_only && a == "--" {
+            positional_only = true
+            i += 1
+            continue
+        }
+        if !positional_only && (a == "-h" || a == "--help") {
+            return .Help
+        }
+        if !positional_only && a == "--json" {
+            opts.json = true
+            i += 1
+            continue
+        }
+        if !positional_only && (a == "--threads" || a == "-j") {
+            if i + 1 >= args.len() {
+                fail CliError { message: "missing value for $a" }
+            }
+            let n = parse_u64_flag(a, args[i + 1])?
+            if n == 0 || n > MAX_WORKTREE_THREADS {
+                fail CliError { message: "--threads must be between 1 and $MAX_WORKTREE_THREADS" }
+            }
+            opts.threads = n
+            i += 2
+            continue
+        }
+        if !positional_only && a.starts_with("--threads=") {
+            let tail: view str = a[10..]
+            let n = parse_u64_flag("--threads", tail.to_owned())?
+            if n == 0 || n > MAX_WORKTREE_THREADS {
+                fail CliError { message: "--threads must be between 1 and $MAX_WORKTREE_THREADS" }
+            }
+            opts.threads = n
+            i += 1
+            continue
+        }
+        if !positional_only && a == "--timeout-s" {
+            if i + 1 >= args.len() {
+                fail CliError { message: "missing value for --timeout-s" }
+            }
+            opts.timeout_s = parse_u64_flag("--timeout-s", args[i + 1])?
+            i += 2
+            continue
+        }
+        if !positional_only && a.starts_with("--timeout-s=") {
+            let tail: view str = a[12..]
+            opts.timeout_s = parse_u64_flag("--timeout-s", tail.to_owned())?
+            i += 1
+            continue
+        }
+        if !positional_only && a.starts_with("-") {
+            fail CliError { message: "unknown flag '$a' for worktrees" }
+        }
+        if opts.roots.len() >= MAX_ROOTS {
+            fail CliError { message: "too many roots (maximum $MAX_ROOTS)" }
+        }
+        opts.roots.push(validate_root_arg(a)?)
+        i += 1
+    }
+    if opts.roots.is_empty() {
+        fail CliError { message: "worktrees requires at least one <root> path" }
+    }
+    .Worktrees(move opts)
+}
+
+pub fn parse_args(args: [str]) -> Command fails { CliError } {
+    if args.is_empty() {
+        fail CliError { message: "missing subcommand (expected 'scan' or 'worktrees')" }
+    }
+    let sub = args[0]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        return .Help
+    }
+    if sub == "-V" || sub == "--version" {
+        return .Version
+    }
+    if sub == "scan" {
+        return parse_scan_opts(args, 1)?
+    }
+    if sub == "worktrees" {
+        return parse_worktrees_opts(args, 1)?
+    }
+    fail CliError { message: "unknown subcommand '$sub' (expected 'scan' or 'worktrees')" }
+}
+
+test "parse scan defaults and flags" {
+    let args: Vec<str> = ["scan", "--json", "--top", "10", "-j", "2", "--timeout-s=60", "/tmp/a", "/tmp/b"]
+    let cmd = parse_args(args)?
+    assert cmd is .Scan(opts) && opts.json && opts.top == 10 && opts.threads == 2 && opts.timeout_s == 60 && opts.roots.len() == 2
+}
+
+test "parse worktrees defaults" {
+    let args: Vec<str> = ["worktrees", "/repo"]
+    let cmd = parse_args(args)?
+    assert cmd is .Worktrees(opts) && !opts.json && opts.threads == 4 && opts.roots.len() == 1
+}
+
+test "reject unknown delete flag and bad threads" {
+    let bad1: Vec<str> = ["scan", "--delete", "/tmp"]
+    let r1 = try parse_args(bad1)
+    assert r1.is_err()
+    let bad2: Vec<str> = ["scan", "--threads", "0", "/tmp"]
+    let r2 = try parse_args(bad2)
+    assert r2.is_err()
+    let bad3: Vec<str> = ["scan"]
+    let r3 = try parse_args(bad3)
+    assert r3.is_err()
+}

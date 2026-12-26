@@ -1,0 +1,490 @@
+namespace sweepwt
+
+pub struct DirJob {
+    pub path: str
+    pub root_dev: u64
+    pub artifact_id: u64
+    pub depth: u64
+    pub in_git: bool
+}
+
+pub struct ArtifactSlot {
+    pub path: str
+    pub kind: str
+    pub marker: str
+    pub logical_bytes: u64
+    pub allocated_bytes: u64
+    pub files: u64
+    pub dirs: u64
+    pub hardlinks_deduped: u64
+    pub cloud_placeholders: u64
+    pub last_used_s: i64
+}
+
+@derive(Copy)
+pub struct ArtifactDelta {
+    pub logical_bytes: u64 = 0
+    pub allocated_bytes: u64 = 0
+    pub files: u64 = 0
+    pub dirs: u64 = 0
+    pub hardlinks_deduped: u64 = 0
+    pub cloud_placeholders: u64 = 0
+    pub last_used_s: i64 = 0
+}
+
+pub struct WorkerTotals {
+    pub scanned_logical_bytes: u64 = 0
+    pub scanned_allocated_bytes: u64 = 0
+    pub scanned_files: u64 = 0
+    pub scanned_dirs: u64 = 0
+    pub hardlinks_deduped: u64 = 0
+    pub skipped_links: u64 = 0
+    pub skipped_mounts: u64 = 0
+    pub cloud_placeholders: u64 = 0
+    pub vanished: u64 = 0
+    pub access_denied_count: u64 = 0
+    pub access_denied_paths: Vec<str> = []
+}
+
+pub fn join_child_path(parent: str, name: str) -> str {
+    if parent.is_empty() {
+        return name.clone()
+    }
+    let sep = if std.os.windows() { "\\" } else { "/" }
+    let last = parent.byte(parent.len() - 1)
+    if last == '/' || last == '\\' {
+        "${parent}${name}"
+    } else {
+        "${parent}${sep}${name}"
+    }
+}
+
+priv fn add_artifact_delta(
+    mut deltas: Map<u64, ArtifactDelta>,
+    id: u64,
+    logical: u64,
+    allocated: u64,
+    files: u64,
+    dirs: u64,
+    hl_deduped: u64,
+    cloud: u64,
+    last_used_s: i64,
+) {
+    if id == 0 { return }
+    let cur = deltas.lookup(id) ?? ArtifactDelta {}
+    let next_last = if last_used_s > cur.last_used_s { last_used_s } else { cur.last_used_s }
+    deltas.insert(id, ArtifactDelta {
+        logical_bytes: cur.logical_bytes + logical,
+        allocated_bytes: cur.allocated_bytes + allocated,
+        files: cur.files + files,
+        dirs: cur.dirs + dirs,
+        hardlinks_deduped: cur.hardlinks_deduped + hl_deduped,
+        cloud_placeholders: cur.cloud_placeholders + cloud,
+        last_used_s: next_last,
+    })
+}
+
+pub fn register_artifact(
+    artifacts_mu: view std.sync.Mutex<Vec<ArtifactSlot>>,
+    path: str,
+    kind: str,
+    marker: str,
+    init_last_used_s: i64,
+) -> u64 {
+    artifacts_mu.with { mut list =>
+        list.push(ArtifactSlot {
+            path: path.clone(),
+            kind: kind.clone(),
+            marker: marker.clone(),
+            logical_bytes: 0,
+            allocated_bytes: 0,
+            files: 0,
+            dirs: 0,
+            hardlinks_deduped: 0,
+            cloud_placeholders: 0,
+            last_used_s: init_last_used_s,
+        })
+        list.len()
+    }
+}
+
+pub fn merge_artifact_deltas(
+    artifacts_mu: view std.sync.Mutex<Vec<ArtifactSlot>>,
+    deltas: Map<u64, ArtifactDelta>,
+) {
+    artifacts_mu.with { mut list =>
+        deltas.for_each { id, d =>
+            if id >= 1 && id <= list.len() {
+                let idx = id - 1
+                list[idx].logical_bytes += d.logical_bytes
+                list[idx].allocated_bytes += d.allocated_bytes
+                list[idx].files += d.files
+                list[idx].dirs += d.dirs
+                list[idx].hardlinks_deduped += d.hardlinks_deduped
+                list[idx].cloud_placeholders += d.cloud_placeholders
+                if d.last_used_s > list[idx].last_used_s {
+                    list[idx].last_used_s = d.last_used_s
+                }
+            }
+        }
+    }
+}
+
+pub fn finalize_scan_report(
+    roots: Vec<str>,
+    backend: str,
+    threads: u64,
+    elapsed_ms: u64,
+    timed_out: bool,
+    top: u64,
+    worker_totals: Vec<WorkerTotals>,
+    slots: Vec<ArtifactSlot>,
+) -> ScanReport needs { std.sys.Random } fails { std.sys.IoError } {
+    let agg = WorkerTotals {}
+    for wt in worker_totals {
+        agg.scanned_logical_bytes += wt.scanned_logical_bytes
+        agg.scanned_allocated_bytes += wt.scanned_allocated_bytes
+        agg.scanned_files += wt.scanned_files
+        agg.scanned_dirs += wt.scanned_dirs
+        agg.hardlinks_deduped += wt.hardlinks_deduped
+        agg.skipped_links += wt.skipped_links
+        agg.skipped_mounts += wt.skipped_mounts
+        agg.cloud_placeholders += wt.cloud_placeholders
+        agg.vanished += wt.vanished
+        agg.access_denied_count += wt.access_denied_count
+        for p in wt.access_denied_paths {
+            agg.access_denied_paths.push(p.clone())
+        }
+    }
+    agg.access_denied_paths.sort()
+
+    let reclaim_logical: u64 = 0
+    let reclaim_alloc: u64 = 0
+    let type_map = std.SecureMap.new<str, TypeSummary>()?
+    let artifacts: Vec<ArtifactEntry> = []
+
+    for s in slots {
+        reclaim_logical += s.logical_bytes
+        reclaim_alloc += s.allocated_bytes
+        let prev = type_map.get_cloned_str(s.kind) ?? TypeSummary {
+            kind: s.kind.clone(),
+            count: 0,
+            logical_bytes: 0,
+            allocated_bytes: 0,
+        }
+        type_map.insert(s.kind.clone(), TypeSummary {
+            kind: s.kind.clone(),
+            count: prev.count + 1,
+            logical_bytes: prev.logical_bytes + s.logical_bytes,
+            allocated_bytes: prev.allocated_bytes + s.allocated_bytes,
+        })
+        artifacts.push(ArtifactEntry {
+            path: s.path.clone(),
+            kind: s.kind.clone(),
+            marker: s.marker.clone(),
+            logical_bytes: s.logical_bytes,
+            allocated_bytes: s.allocated_bytes,
+            files: s.files,
+            dirs: s.dirs,
+            hardlinks_deduped: s.hardlinks_deduped,
+            cloud_placeholders: s.cloud_placeholders,
+            last_used_s: s.last_used_s,
+        })
+    }
+
+    artifacts.sort_by { a, b =>
+        if a.allocated_bytes != b.allocated_bytes {
+            b.allocated_bytes.cmp(a.allocated_bytes)
+        } else if a.logical_bytes != b.logical_bytes {
+            b.logical_bytes.cmp(a.logical_bytes)
+        } else {
+            a.path.cmp(b.path)
+        }
+    }
+
+    let by_type: Vec<TypeSummary> = []
+    type_map.for_each { _k, v =>
+        by_type.push(v.clone())
+    }
+    by_type.sort_by { a, b =>
+        if a.allocated_bytes != b.allocated_bytes {
+            b.allocated_bytes.cmp(a.allocated_bytes)
+        } else {
+            a.kind.cmp(b.kind)
+        }
+    }
+
+    let artifact_count = artifacts.len()
+    if top > 0 && artifacts.len() > top {
+        artifacts.truncate(top)
+    }
+
+    ScanReport {
+        roots: roots.clone(),
+        backend: backend.clone(),
+        threads,
+        elapsed_ms,
+        timed_out,
+        scanned_logical_bytes: agg.scanned_logical_bytes,
+        scanned_allocated_bytes: agg.scanned_allocated_bytes,
+        scanned_files: agg.scanned_files,
+        scanned_dirs: agg.scanned_dirs,
+        reclaimable_logical_bytes: reclaim_logical,
+        reclaimable_allocated_bytes: reclaim_alloc,
+        artifact_count,
+        hardlinks_deduped: agg.hardlinks_deduped,
+        skipped_links: agg.skipped_links,
+        skipped_mounts: agg.skipped_mounts,
+        cloud_placeholders: agg.cloud_placeholders,
+        vanished: agg.vanished,
+        access_denied_count: agg.access_denied_count,
+        access_denied_paths: agg.access_denied_paths,
+        by_type,
+        artifacts,
+    }
+}
+
+priv fn has_inner_pyvenv_fs(dir_path: str) -> bool needs { std.sys.Fs } {
+    let cfg = join_child_path(dir_path, "pyvenv.cfg")
+    try {
+        std.sys.Fs.exists(cfg)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Pure `std.sys.Fs` scanner (v1 baseline).
+/// Note: `std.sys.Stat` does not report allocated disk blocks or cloud placeholder flags,
+/// so this baseline uses `st.len` as an approximation for allocated bytes.
+pub fn run_scan_std_fs(opts: ScanOpts) -> ScanReport needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, CliError } {
+    let start_ns = std.perf.now_ns()
+    let deadline_ns: u64 = if opts.timeout_s > 0 { start_ns + opts.timeout_s * 1_000_000_000 } else { 0 }
+    let ci = std.os.windows()
+
+    let init_jobs: Vec<DirJob> = []
+    for r in opts.roots {
+        let st = try {
+            std.sys.Fs.stat(r)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let msg = kind.message()
+                fail CliError { message: "cannot stat root '$r': $msg" }
+            },
+        }
+        if !(st.kind is .Dir) {
+            fail CliError { message: "root '$r' is not a directory" }
+        }
+        init_jobs.push(DirJob {
+            path: r.clone(),
+            root_dev: st.dev,
+            artifact_id: 0,
+            depth: 0,
+            in_git: false,
+        })
+    }
+
+    let inodes = InodeTable.new()?
+    defer InodeTable.close(move inodes)
+    let work_ch = std.sync.Channel.unbounded<DirJob>()
+    defer std.sync.Channel.release(move work_ch)
+    let pending = std.sync.Atomic.new(init_jobs.len())
+    for j in move init_jobs {
+        let _ = work_ch.try_send(move j)
+    }
+    let artifacts_mu = std.sync.Mutex.new(Vec.new<ArtifactSlot>())
+    let timed_out_flag = std.sync.Atomic.new(0u64)
+
+    let worker_results = std.tasks.for_n_bounded(opts.threads, opts.threads) { _wid =>
+        let totals = WorkerTotals {}
+        let local_deltas: Map<u64, ArtifactDelta> = Map.new()
+        let local_stack: Vec<DirJob> = []
+
+        loop {
+            let cur_opt: Option<DirJob> = if !local_stack.is_empty() {
+                (try local_stack.pop()).ok()
+            } else {
+                (try work_ch.recv()).ok()
+            }
+            let .Some(job) = cur_opt else { break }
+
+            if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
+                timed_out_flag.store(1u64, .Relaxed)
+                std.sync.Channel.close(work_ch)
+                break
+            }
+
+            totals.scanned_dirs += 1
+            if job.artifact_id > 0 {
+                add_artifact_delta(mut local_deltas, job.artifact_id, 0, 0, 0, 1, 0, 0, 0)
+            }
+
+            let entries_res = try std.sys.Fs.list(job.path)
+            let entries: Vec<std.sys.DirEntry> = match entries_res {
+                .Ok(v) => v,
+                .Err(e) => {
+                    match e.kind {
+                        .Denied => {
+                            totals.access_denied_count += 1
+                            totals.access_denied_paths.push(job.path.clone())
+                        },
+                        .NotFound | .NotDir => {
+                            totals.vanished += 1
+                        },
+                        _ => {
+                            totals.access_denied_count += 1
+                            totals.access_denied_paths.push(job.path.clone())
+                        },
+                    }
+                    if pending.fetch_sub(1, .AcqRel) == 1 {
+                        std.sync.Channel.close(work_ch)
+                    }
+                    continue
+                },
+            }
+
+            // Collect sibling names if we might match build artifacts in this directory
+            let check_markers = job.artifact_id == 0 && !job.in_git
+            let sibling_names: Vec<str> = []
+            let has_py_file = false
+            if check_markers {
+                for e in entries {
+                    if ends_with_ci(e.name, ".py", ci) {
+                        has_py_file = true
+                    }
+                    sibling_names.push(e.name.clone())
+                }
+            }
+
+            let dir_logical: u64 = 0
+            let dir_alloc: u64 = 0
+            let dir_files: u64 = 0
+            let dir_hl: u64 = 0
+            let dir_max_mtime_s: i64 = 0
+            let subdirs: Vec<DirJob> = []
+
+            for e in entries {
+                if e.kind is .Symlink {
+                    totals.skipped_links += 1
+                    continue
+                }
+                let child_path = join_child_path(job.path, e.name)
+                if e.kind is .Dir {
+                    if job.depth >= MAX_DEPTH {
+                        totals.skipped_links += 1
+                        continue
+                    }
+                    let st_res = try std.sys.Fs.stat(child_path)
+                    let st = match st_res {
+                        .Ok(s) => s,
+                        .Err(err) => {
+                            match err.kind {
+                                .Denied => {
+                                    totals.access_denied_count += 1
+                                    totals.access_denied_paths.push(child_path.clone())
+                                },
+                                .NotFound | .NotDir => { totals.vanished += 1 },
+                                _ => { totals.vanished += 1 },
+                            }
+                            continue
+                        },
+                    }
+                    if st.kind is .Symlink {
+                        totals.skipped_links += 1
+                        continue
+                    }
+                    if !std.os.windows() && job.root_dev != 0 && st.dev != 0 && st.dev != job.root_dev {
+                        totals.skipped_mounts += 1
+                        continue
+                    }
+                    let child_in_git = job.in_git || is_git_entry(e.name, ci)
+                    let child_art_id = job.artifact_id
+                    if check_markers && !child_in_git && is_candidate_artifact_dir(e.name, ci) {
+                        let mtime_s = st.modified.ns / 1_000_000_000
+                        if is_inner_venv_candidate(e.name, ci) {
+                            if has_inner_pyvenv_fs(child_path) {
+                                child_art_id = register_artifact(artifacts_mu, child_path, "python_venv", "pyvenv.cfg", mtime_s)
+                            }
+                        } else if match_sibling_artifact(e.name, sibling_names, has_py_file, ci) is .Some(hit) {
+                            child_art_id = register_artifact(artifacts_mu, child_path, hit.kind, hit.marker, mtime_s)
+                        }
+                    }
+                    subdirs.push(DirJob {
+                        path: child_path,
+                        root_dev: job.root_dev,
+                        artifact_id: child_art_id,
+                        depth: job.depth + 1,
+                        in_git: child_in_git,
+                    })
+                } else if e.kind is .File {
+                    let st_res = try std.sys.Fs.stat(child_path)
+                    let st = match st_res {
+                        .Ok(s) => s,
+                        .Err(err) => {
+                            match err.kind {
+                                .Denied => { totals.access_denied_count += 1 },
+                                _ => { totals.vanished += 1 },
+                            }
+                            continue
+                        },
+                    }
+                    if st.kind is .Symlink {
+                        totals.skipped_links += 1
+                        continue
+                    }
+                    let mtime_s = st.modified.ns / 1_000_000_000
+                    if mtime_s > dir_max_mtime_s {
+                        dir_max_mtime_s = mtime_s
+                    }
+                    // Hardlink dedup
+                    let is_dup = if (st.nlink > 1 || (std.os.windows() && st.nlink == 0)) && (st.inode != 0 || st.inode_hi != 0) {
+                        !inodes.claim(FileKey { dev: st.dev, ino_lo: st.inode, ino_hi: st.inode_hi })
+                    } else {
+                        false
+                    }
+                    if is_dup {
+                        dir_hl += 1
+                    } else {
+                        dir_files += 1
+                        dir_logical += st.len
+                        dir_alloc += st.len
+                    }
+                }
+            }
+
+            totals.scanned_files += dir_files
+            totals.scanned_logical_bytes += dir_logical
+            totals.scanned_allocated_bytes += dir_alloc
+            totals.hardlinks_deduped += dir_hl
+            if job.artifact_id > 0 {
+                add_artifact_delta(mut local_deltas, job.artifact_id, dir_logical, dir_alloc, dir_files, 0, dir_hl, 0, dir_max_mtime_s)
+            }
+
+            if !subdirs.is_empty() {
+                let _ = pending.fetch_add(subdirs.len(), .Release)
+                if opts.threads > 1 && subdirs.len() > 1 {
+                    let share_count = subdirs.len() / 2
+                    for _ in 0..share_count {
+                        if (try subdirs.pop()).ok() is .Some(sd) {
+                            let _ = work_ch.try_send(move sd)
+                        }
+                    }
+                }
+                for sd in move subdirs {
+                    local_stack.push(move sd)
+                }
+            }
+            if pending.fetch_sub(1, .AcqRel) == 1 {
+                std.sync.Channel.close(work_ch)
+            }
+        }
+
+        merge_artifact_deltas(artifacts_mu, local_deltas)
+        totals
+    }
+
+    let slots = std.sync.Mutex.into_inner(move artifacts_mu)
+    let timed_out = timed_out_flag.load(.Relaxed) != 0
+    let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000
+    let cap_top = if opts.json { opts.top } else { 0 }
+    finalize_scan_report(opts.roots, "std-fs", opts.threads, elapsed_ms, timed_out, cap_top, worker_results, slots)?
+}

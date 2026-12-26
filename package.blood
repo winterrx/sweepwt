@@ -1,0 +1,14 @@
+Package {
+    name: "sweepwt"
+    version: "0.1.0"
+    entry: "sweepwt.main"
+    ffi: Ffi {
+        symbols: ["sweepwt_*"]
+        linux: Link {
+            c_sources: ["native/platform_linux.c"]
+        }
+        windows: Link {
+            c_sources: ["native/platform_win.c"]
+        }
+    }
+}

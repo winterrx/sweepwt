@@ -1,0 +1,337 @@
+namespace sweepwt
+
+priv const LINUX_AT_NO_AUTOMOUNT: i32 = 2048
+priv const LINUX_STATX_ATIME: u32 = 32u32
+priv const LINUX_STATX_ATTR_MOUNT_ROOT: u64 = 0x2000u64
+
+priv const LINUX_DT_UNKNOWN: u8 = 0u8
+priv const LINUX_DT_DIR: u8 = 4u8
+priv const LINUX_DT_REG: u8 = 8u8
+priv const LINUX_DT_LNK: u8 = 10u8
+
+priv const LINUX_S_IFMT: u16 = 0xF000u16
+priv const LINUX_S_IFDIR: u16 = 0x4000u16
+priv const LINUX_S_IFREG: u16 = 0x8000u16
+priv const LINUX_S_IFLNK: u16 = 0xA000u16
+
+priv struct PendingSubdir {
+    pub name: str
+    pub mtime_s: i64
+}
+
+priv fn add_linux_delta(
+    mut deltas: Map<u64, ArtifactDelta>,
+    id: u64,
+    logical: u64,
+    allocated: u64,
+    files: u64,
+    dirs: u64,
+    hl_deduped: u64,
+    last_used_s: i64,
+) {
+    if id == 0 { return }
+    let cur = deltas.lookup(id) ?? ArtifactDelta {}
+    let next_last = if last_used_s > cur.last_used_s { last_used_s } else { cur.last_used_s }
+    deltas.insert(id, ArtifactDelta {
+        logical_bytes: cur.logical_bytes + logical,
+        allocated_bytes: cur.allocated_bytes + allocated,
+        files: cur.files + files,
+        dirs: cur.dirs + dirs,
+        hardlinks_deduped: cur.hardlinks_deduped + hl_deduped,
+        cloud_placeholders: cur.cloud_placeholders,
+        last_used_s: next_last,
+    })
+}
+
+priv fn has_inner_pyvenv_linux(dir_path: str) -> bool needs { std.os.Libc } {
+    let dir_res = try std.os.DirFd.open_dir_nofollow(dir_path)
+    match dir_res {
+        .Ok(d) => {
+            let ok = d.access_bytes(b"pyvenv.cfg", 0)
+            std.os.DirFd.close_quiet(move d)
+            ok
+        },
+        .Err(_) => false,
+    }
+}
+
+/// High-speed native Linux scanner using `DirFd` + `getdents64` (`DirCursor`) + `statx`.
+/// Zero per-file path string allocations, exact `stx.blocks * 512` allocated bytes,
+/// strict `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`/`AT_NO_AUTOMOUNT` and mount-boundary checks.
+pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, PlatformSys } fails { std.sys.IoError, CliError } {
+    let start_ns = std.perf.now_ns()
+    let deadline_ns: u64 = if opts.timeout_s > 0 { start_ns + opts.timeout_s * 1_000_000_000 } else { 0 }
+
+    if opts.low_prio {
+        let _ = PlatformSys.set_low_io_prio()
+    }
+
+    let statx_flags: i32 = std.os.AT_SYMLINK_NOFOLLOW | LINUX_AT_NO_AUTOMOUNT | std.os.AT_STATX_DONT_SYNC
+    let statx_mask: u32 = std.os.STATX_LITE_MTIME | LINUX_STATX_ATIME
+
+    let init_jobs: Vec<DirJob> = []
+    for r in opts.roots {
+        let open_res = try std.os.DirFd.open_dir(r)
+        let root_dir = match open_res {
+            .Ok(d) => d,
+            .Err(e) => {
+                if e.code == std.os.EACCES || e.code == std.os.EPERM {
+                    fail CliError { message: "permission denied on root '$r'" }
+                } else if e.code == std.os.ENOTDIR {
+                    fail CliError { message: "root '$r' is not a directory" }
+                } else {
+                    fail CliError { message: "cannot open root '$r' (errno ${e.code})" }
+                }
+            },
+        }
+        let stx = std.os.zero_statx()
+        let st_res = try root_dir.statx_self(statx_mask, mut stx)
+        std.os.DirFd.close_quiet(move root_dir)
+        if st_res.is_err() {
+            fail CliError { message: "cannot stat root '$r'" }
+        }
+        init_jobs.push(DirJob {
+            path: r.clone(),
+            root_dev: stx.dev(),
+            artifact_id: 0,
+            depth: 0,
+            in_git: false,
+        })
+    }
+
+    let inodes = InodeTable.new()?
+    defer InodeTable.close(move inodes)
+    let work_ch = std.sync.Channel.unbounded<DirJob>()
+    defer std.sync.Channel.release(move work_ch)
+    let pending = std.sync.Atomic.new(init_jobs.len())
+    for j in move init_jobs {
+        let _ = work_ch.try_send(move j)
+    }
+    let artifacts_mu = std.sync.Mutex.new(Vec.new<ArtifactSlot>())
+    let timed_out_flag = std.sync.Atomic.new(0u64)
+
+    let worker_results = std.tasks.for_n_bounded(opts.threads, opts.threads) { _wid =>
+        if opts.low_prio {
+            let _ = PlatformSys.set_low_io_prio()
+        }
+        let totals = WorkerTotals {}
+        let local_deltas: Map<u64, ArtifactDelta> = Map.new()
+        let local_stack: Vec<DirJob> = []
+        let dent_buf = std.bytes.Bytes.with_capacity(65536)
+        let stx = std.os.zero_statx()
+
+        loop {
+            let cur_opt: Option<DirJob> = if !local_stack.is_empty() {
+                (try local_stack.pop()).ok()
+            } else {
+                (try work_ch.recv()).ok()
+            }
+            let .Some(job) = cur_opt else { break }
+
+            if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
+                timed_out_flag.store(1u64, .Relaxed)
+                std.sync.Channel.close(work_ch)
+                break
+            }
+
+            let dir_res = if job.depth == 0 {
+                try std.os.DirFd.open_dir(job.path)
+            } else {
+                try std.os.DirFd.open_dir_nofollow(job.path)
+            }
+            let dir = match dir_res {
+                .Ok(d) => d,
+                .Err(e) => {
+                    if e.code == std.os.EACCES || e.code == std.os.EPERM {
+                        totals.access_denied_count += 1
+                        totals.access_denied_paths.push(job.path.clone())
+                    } else if e.code == std.os.ELOOP {
+                        totals.skipped_links += 1
+                    } else if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR {
+                        totals.vanished += 1
+                    } else {
+                        totals.access_denied_count += 1
+                        totals.access_denied_paths.push(job.path.clone())
+                    }
+                    if pending.fetch_sub(1, .AcqRel) == 1 {
+                        std.sync.Channel.close(work_ch)
+                    }
+                    continue
+                },
+            }
+
+            totals.scanned_dirs += 1
+            if job.artifact_id > 0 {
+                add_linux_delta(mut local_deltas, job.artifact_id, 0, 0, 0, 1, 0, 0)
+            }
+
+            let check_markers = job.artifact_id == 0 && !job.in_git
+            let sibling_names: Vec<str> = []
+            let has_py_file = false
+            let pending_dirs: Vec<PendingSubdir> = []
+
+            let dir_logical: u64 = 0
+            let dir_alloc: u64 = 0
+            let dir_files: u64 = 0
+            let dir_hl: u64 = 0
+            let dir_max_last_s: i64 = 0
+
+            let cur = std.os.DirCursor.new()
+            let chunk_cap: u64 = 65536
+            loop {
+                let got_chunk = try cur.read_chunk(dir, mut dent_buf, chunk_cap)
+                match got_chunk {
+                    .Ok(has_more) => {
+                        if !has_more { break }
+                    },
+                    .Err(e) => {
+                        if e.code == std.os.EACCES || e.code == std.os.EPERM {
+                            totals.access_denied_count += 1
+                            totals.access_denied_paths.push(job.path.clone())
+                        } else {
+                            totals.vanished += 1
+                        }
+                        break
+                    },
+                }
+
+                loop {
+                    let next_res = try cur.next_in_chunk(dent_buf)
+                    let dent_opt = match next_res {
+                        .Ok(o) => o,
+                        .Err(_) => { break },
+                    }
+                    let .Some(dent) = dent_opt else { break }
+
+                    let name_end = dent.name_off + dent.name_len
+                    if check_markers {
+                        let nm = std.text.from_utf8_lossy(dent_buf.view_range(dent.name_off, name_end))
+                        if nm.ends_with(".py") {
+                            has_py_file = true
+                        }
+                        sibling_names.push(move nm)
+                    }
+
+                    if dent.dtype == LINUX_DT_LNK {
+                        totals.skipped_links += 1
+                        continue
+                    }
+
+                    if dent.dtype == LINUX_DT_REG || dent.dtype == LINUX_DT_DIR || dent.dtype == LINUX_DT_UNKNOWN {
+                        let sx_res = try dir.statx_in(dent_buf, dent.name_off, dent.name_len, statx_flags, statx_mask, mut stx)
+                        match sx_res {
+                            .Ok(_) => {},
+                            .Err(e) => {
+                                if e.code == std.os.EACCES || e.code == std.os.EPERM {
+                                    totals.access_denied_count += 1
+                                } else {
+                                    totals.vanished += 1
+                                }
+                                continue
+                            },
+                        }
+
+                        let ftype = stx.mode & LINUX_S_IFMT
+                        if ftype == LINUX_S_IFLNK {
+                            totals.skipped_links += 1
+                            continue
+                        }
+                        if ftype == LINUX_S_IFDIR {
+                            if (stx.attributes & LINUX_STATX_ATTR_MOUNT_ROOT) != 0
+                                || (job.root_dev != 0 && stx.dev() != job.root_dev)
+                            {
+                                totals.skipped_mounts += 1
+                                continue
+                            }
+                            if job.depth >= MAX_DEPTH {
+                                totals.skipped_links += 1
+                                continue
+                            }
+                            let nm = std.text.from_utf8_lossy(dent_buf.view_range(dent.name_off, name_end))
+                            pending_dirs.push(PendingSubdir { name: move nm, mtime_s: stx.mtime_sec })
+                            continue
+                        }
+                        if ftype == LINUX_S_IFREG {
+                            let last_s = if stx.atime_sec > stx.mtime_sec { stx.atime_sec } else { stx.mtime_sec }
+                            if last_s > dir_max_last_s {
+                                dir_max_last_s = last_s
+                            }
+                            let is_dup = if stx.nlink > 1 && stx.ino != 0 {
+                                !inodes.claim(FileKey { dev: stx.dev(), ino_lo: stx.ino, ino_hi: 0 })
+                            } else {
+                                false
+                            }
+                            if is_dup {
+                                dir_hl += 1
+                            } else {
+                                dir_files += 1
+                                dir_logical += stx.size
+                                dir_alloc += stx.blocks * 512
+                            }
+                        }
+                    }
+                }
+            }
+
+            std.os.DirFd.close_quiet(move dir)
+
+            totals.scanned_files += dir_files
+            totals.scanned_logical_bytes += dir_logical
+            totals.scanned_allocated_bytes += dir_alloc
+            totals.hardlinks_deduped += dir_hl
+            if job.artifact_id > 0 {
+                add_linux_delta(mut local_deltas, job.artifact_id, dir_logical, dir_alloc, dir_files, 0, dir_hl, dir_max_last_s)
+            }
+
+            let subdirs: Vec<DirJob> = []
+            for pd in pending_dirs {
+                let child_path = join_child_path(job.path, pd.name)
+                let child_in_git = job.in_git || is_git_entry(pd.name, false)
+                let child_art_id = job.artifact_id
+                if check_markers && !child_in_git && is_candidate_artifact_dir(pd.name, false) {
+                    if is_inner_venv_candidate(pd.name, false) {
+                        if has_inner_pyvenv_linux(child_path) {
+                            child_art_id = register_artifact(artifacts_mu, child_path, "python_venv", "pyvenv.cfg", pd.mtime_s)
+                        }
+                    } else if match_sibling_artifact(pd.name, sibling_names, has_py_file, false) is .Some(hit) {
+                        child_art_id = register_artifact(artifacts_mu, child_path, hit.kind, hit.marker, pd.mtime_s)
+                    }
+                }
+                subdirs.push(DirJob {
+                    path: child_path,
+                    root_dev: job.root_dev,
+                    artifact_id: child_art_id,
+                    depth: job.depth + 1,
+                    in_git: child_in_git,
+                })
+            }
+
+            if !subdirs.is_empty() {
+                let _ = pending.fetch_add(subdirs.len(), .Release)
+                if opts.threads > 1 && subdirs.len() > 1 {
+                    let share_count = subdirs.len() / 2
+                    for _ in 0..share_count {
+                        if (try subdirs.pop()).ok() is .Some(sd) {
+                            let _ = work_ch.try_send(move sd)
+                        }
+                    }
+                }
+                for sd in move subdirs {
+                    local_stack.push(move sd)
+                }
+            }
+            if pending.fetch_sub(1, .AcqRel) == 1 {
+                std.sync.Channel.close(work_ch)
+            }
+        }
+
+        merge_artifact_deltas(artifacts_mu, local_deltas)
+        totals
+    }
+
+    let slots = std.sync.Mutex.into_inner(move artifacts_mu)
+    let timed_out = timed_out_flag.load(.Relaxed) != 0
+    let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000
+    let cap_top = if opts.json { opts.top } else { 0 }
+    finalize_scan_report(opts.roots, "linux-statx", opts.threads, elapsed_ms, timed_out, cap_top, worker_results, slots)?
+}

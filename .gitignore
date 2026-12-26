@@ -1,0 +1,10 @@
+.blood/
+.tmp-test/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/sweepwt

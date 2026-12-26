@@ -1,0 +1,312 @@
+namespace sweepwt
+
+@derive(std.Json)
+pub struct ArtifactEntry {
+    pub path: str
+    pub kind: str
+    pub marker: str
+    pub logical_bytes: u64
+    pub allocated_bytes: u64
+    pub files: u64
+    pub dirs: u64
+    pub hardlinks_deduped: u64
+    pub cloud_placeholders: u64
+    pub last_used_s: i64
+}
+
+@derive(std.Json)
+pub struct TypeSummary {
+    pub kind: str
+    pub count: u64
+    pub logical_bytes: u64
+    pub allocated_bytes: u64
+}
+
+@derive(std.Json)
+pub struct ScanReport {
+    pub roots: Vec<str>
+    pub backend: str
+    pub threads: u64
+    pub elapsed_ms: u64
+    pub timed_out: bool
+    pub scanned_logical_bytes: u64
+    pub scanned_allocated_bytes: u64
+    pub scanned_files: u64
+    pub scanned_dirs: u64
+    pub reclaimable_logical_bytes: u64
+    pub reclaimable_allocated_bytes: u64
+    pub artifact_count: u64
+    pub hardlinks_deduped: u64
+    pub skipped_links: u64
+    pub skipped_mounts: u64
+    pub cloud_placeholders: u64
+    pub vanished: u64
+    pub access_denied_count: u64
+    pub access_denied_paths: Vec<str>
+    pub by_type: Vec<TypeSummary>
+    pub artifacts: Vec<ArtifactEntry>
+}
+
+@derive(std.Json)
+pub struct WorktreeEntry {
+    pub path: str
+    pub branch: str
+    pub head_oid: str
+    pub last_commit_s: i64
+    pub uncommitted: u64
+    pub untracked: u64
+    pub unpushed: i64
+    pub has_upstream: bool
+    pub classification: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct WorktreeReport {
+    pub roots: Vec<str>
+    pub threads: u64
+    pub elapsed_ms: u64
+    pub timed_out: bool
+    pub total_worktrees: u64
+    pub safe_looking: u64
+    pub has_unsaved_work: u64
+    pub unknown: u64
+    pub access_denied_count: u64
+    pub access_denied_paths: Vec<str>
+    pub worktrees: Vec<WorktreeEntry>
+}
+
+pub fn format_bytes(b: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    if b >= gib {
+        let whole = b / gib
+        let tenths = ((b % gib) * 10) / gib
+        return "${whole}.${tenths} GiB"
+    }
+    if b >= mib {
+        let whole = b / mib
+        let tenths = ((b % mib) * 10) / mib
+        return "${whole}.${tenths} MiB"
+    }
+    if b >= kib {
+        let whole = b / kib
+        let tenths = ((b % kib) * 10) / kib
+        return "${whole}.${tenths} KiB"
+    }
+    "${b} B"
+}
+
+pub fn format_epoch_utc(epoch_s: i64) -> str {
+    if epoch_s <= 0 {
+        return "-"
+    }
+    // Saturate safely into i64 nanoseconds (valid through year 2262)
+    if epoch_s > 9_000_000_000 {
+        return "-"
+    }
+    let ts = std.time.Timestamp { ns: epoch_s * 1_000_000_000 }
+    std.time.format_rfc3339(ts)
+}
+
+pub fn format_scan_text(r: ScanReport, top: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("sweepwt scan (backend=")
+    out.push_str(r.backend)
+    out.push_str(", threads=")
+    out.push_u64(r.threads)
+    out.push_str(", elapsed=")
+    out.push_u64(r.elapsed_ms)
+    out.push_str(" ms")
+    if r.timed_out {
+        out.push_str(", TIMED OUT - partial")
+    }
+    out.push_str(")\n")
+
+    out.push_str("Scanned total: ")
+    out.push_str(format_bytes(r.scanned_allocated_bytes))
+    out.push_str(" alloc / ")
+    out.push_str(format_bytes(r.scanned_logical_bytes))
+    out.push_str(" logical (")
+    out.push_u64(r.scanned_files)
+    out.push_str(" files, ")
+    out.push_u64(r.scanned_dirs)
+    out.push_str(" dirs)\n")
+
+    out.push_str("Reclaimable:   ")
+    out.push_str(format_bytes(r.reclaimable_allocated_bytes))
+    out.push_str(" alloc / ")
+    out.push_str(format_bytes(r.reclaimable_logical_bytes))
+    out.push_str(" logical across ")
+    out.push_u64(r.artifact_count)
+    out.push_str(" artifact folders\n")
+
+    out.push_str("Skipped/notes: hardlinks_deduped=")
+    out.push_u64(r.hardlinks_deduped)
+    out.push_str(" links=")
+    out.push_u64(r.skipped_links)
+    out.push_str(" mounts=")
+    out.push_u64(r.skipped_mounts)
+    out.push_str(" cloud=")
+    out.push_u64(r.cloud_placeholders)
+    out.push_str(" vanished=")
+    out.push_u64(r.vanished)
+    out.push_str(" denied=")
+    out.push_u64(r.access_denied_count)
+    out.push_str("\n")
+
+    if !r.by_type.is_empty() {
+        out.push_str("\nBy type:\n")
+        out.push_str("  TYPE              COUNT    ALLOCATED      LOGICAL\n")
+        for t in r.by_type {
+            out.push_str("  ")
+            out.push_str(t.kind)
+            out.push_str("\t")
+            out.push_u64(t.count)
+            out.push_str("\t")
+            out.push_str(format_bytes(t.allocated_bytes))
+            out.push_str("\t")
+            out.push_str(format_bytes(t.logical_bytes))
+            out.push_str("\n")
+        }
+    }
+
+    if !r.artifacts.is_empty() {
+        let shown = if top > 0 && top < r.artifacts.len() { top } else { r.artifacts.len() }
+        out.push_str("\nTop artifacts (showing ")
+        out.push_u64(shown)
+        out.push_str(" of ")
+        out.push_u64(r.artifact_count)
+        out.push_str("):\n")
+        out.push_str("  ALLOCATED\tLOGICAL\tTYPE\tMARKER\tLAST_USE\tPATH\n")
+        for i in 0..shown {
+            let a = r.artifacts[i]
+            out.push_str("  ")
+            out.push_str(format_bytes(a.allocated_bytes))
+            out.push_str("\t")
+            out.push_str(format_bytes(a.logical_bytes))
+            out.push_str("\t")
+            out.push_str(a.kind)
+            out.push_str("\t")
+            out.push_str(a.marker)
+            out.push_str("\t")
+            out.push_str(format_epoch_utc(a.last_used_s))
+            out.push_str("\t")
+            out.push_str(a.path)
+            out.push_str("\n")
+        }
+    }
+
+    if r.access_denied_count > 0 {
+        out.push_str("\nAccess denied (")
+        out.push_u64(r.access_denied_count)
+        out.push_str("):\n")
+        for p in r.access_denied_paths {
+            out.push_str("  ")
+            out.push_str(p)
+            out.push_str("\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn format_worktrees_text(r: WorktreeReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("sweepwt worktrees (threads=")
+    out.push_u64(r.threads)
+    out.push_str(", elapsed=")
+    out.push_u64(r.elapsed_ms)
+    out.push_str(" ms")
+    if r.timed_out {
+        out.push_str(", TIMED OUT - partial")
+    }
+    out.push_str(")\n")
+
+    out.push_str("Total: ")
+    out.push_u64(r.total_worktrees)
+    out.push_str(" | safe-looking=")
+    out.push_u64(r.safe_looking)
+    out.push_str(" | has unsaved work=")
+    out.push_u64(r.has_unsaved_work)
+    out.push_str(" | unknown=")
+    out.push_u64(r.unknown)
+    out.push_str(" | denied=")
+    out.push_u64(r.access_denied_count)
+    out.push_str("\n\n")
+
+    out.push_str("CLASS\tBRANCH\tLAST_COMMIT\tDIRTY\tUNTRACKED\tUNPUSHED\tPATH\tREASON\n")
+    for w in r.worktrees {
+        out.push_str(w.classification)
+        out.push_str("\t")
+        out.push_str(w.branch)
+        out.push_str("\t")
+        out.push_str(format_epoch_utc(w.last_commit_s))
+        out.push_str("\t")
+        out.push_u64(w.uncommitted)
+        out.push_str("\t")
+        out.push_u64(w.untracked)
+        out.push_str("\t")
+        if w.unpushed < 0 {
+            out.push_str("?")
+        } else {
+            out.push_i64(w.unpushed)
+        }
+        out.push_str("\t")
+        out.push_str(w.path)
+        out.push_str("\t")
+        out.push_str(w.reason)
+        out.push_str("\n")
+    }
+
+    if r.access_denied_count > 0 {
+        out.push_str("\nAccess denied (")
+        out.push_u64(r.access_denied_count)
+        out.push_str("):\n")
+        for p in r.access_denied_paths {
+            out.push_str("  ")
+            out.push_str(p)
+            out.push_str("\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+test "format bytes human readable" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(1024) == "1.0 KiB"
+    assert format_bytes(1536) == "1.5 KiB"
+    assert format_bytes(1048576) == "1.0 MiB"
+}
+
+test "json encode scan report produces valid json" {
+    let r = ScanReport {
+        roots: ["/tmp"],
+        backend: "std-fs",
+        threads: 4,
+        elapsed_ms: 12,
+        timed_out: false,
+        scanned_logical_bytes: 100,
+        scanned_allocated_bytes: 4096,
+        scanned_files: 1,
+        scanned_dirs: 1,
+        reclaimable_logical_bytes: 0,
+        reclaimable_allocated_bytes: 0,
+        artifact_count: 0,
+        hardlinks_deduped: 0,
+        skipped_links: 0,
+        skipped_mounts: 0,
+        cloud_placeholders: 0,
+        vanished: 0,
+        access_denied_count: 0,
+        access_denied_paths: [],
+        by_type: [],
+        artifacts: [],
+    }
+    let encoded = std.json.encode(r)
+    assert encoded.contains("\"scanned_allocated_bytes\":4096")
+    let decoded = std.json.decode<ScanReport>(encoded)?
+    assert decoded.scanned_allocated_bytes == 4096
+}

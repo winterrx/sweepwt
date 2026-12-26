@@ -1,0 +1,172 @@
+namespace sweepwt
+
+pub struct MarkerMatch {
+    pub kind: str
+    pub marker: str
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn eq_name(a: str, b: str, ci: bool) -> bool {
+    if a.len() != b.len() { return false }
+    if !ci { return a == b }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ends_with_ci(s: str, suffix: str, ci: bool) -> bool {
+    if s.len() < suffix.len() { return false }
+    if !ci { return s.ends_with(suffix) }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ascii_lower(s.byte(off + i)) != ascii_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_git_entry(name: str, ci: bool) -> bool {
+    eq_name(name, ".git", ci)
+}
+
+pub fn is_inner_venv_candidate(name: str, ci: bool) -> bool {
+    eq_name(name, ".venv", ci) || eq_name(name, "venv", ci)
+}
+
+pub fn is_candidate_artifact_dir(name: str, ci: bool) -> bool {
+    eq_name(name, "node_modules", ci)
+        || eq_name(name, "target", ci)
+        || eq_name(name, ".next", ci)
+        || eq_name(name, "dist", ci)
+        || eq_name(name, "build", ci)
+        || eq_name(name, ".turbo", ci)
+        || eq_name(name, ".venv", ci)
+        || eq_name(name, "venv", ci)
+        || eq_name(name, ".blood", ci)
+        || eq_name(name, ".nuxt", ci)
+        || eq_name(name, ".svelte-kit", ci)
+        || eq_name(name, ".astro", ci)
+        || eq_name(name, ".vite", ci)
+        || eq_name(name, ".parcel-cache", ci)
+        || eq_name(name, "__pycache__", ci)
+        || eq_name(name, ".pytest_cache", ci)
+        || eq_name(name, ".mypy_cache", ci)
+        || eq_name(name, ".ruff_cache", ci)
+        || eq_name(name, ".gradle", ci)
+        || eq_name(name, ".zig-cache", ci)
+        || eq_name(name, "zig-out", ci)
+}
+
+priv fn has_any_marker(siblings: [str], wanted: [str], ci: bool) -> Option<str> {
+    for w in wanted {
+        for s in siblings {
+            if eq_name(s, w, ci) {
+                return .Some(w.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Checks whether a candidate directory name is proven by sibling filenames in its parent directory.
+/// Note: `.venv` and `venv` are proven by an inner `pyvenv.cfg` check instead.
+priv fn match_sibling_artifact(dir_name: str, siblings: [str], has_py_file: bool, ci: bool) -> Option<MarkerMatch> {
+    if eq_name(dir_name, "node_modules", ci) {
+        let m = has_any_marker(siblings, ["package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb", "pnpm-workspace.yaml"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "node_modules", marker: mk }) }
+        return .None
+    }
+    if eq_name(dir_name, "target", ci) {
+        let m = has_any_marker(siblings, ["Cargo.toml"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "rust_target", marker: mk }) }
+        return .None
+    }
+    if eq_name(dir_name, ".next", ci) {
+        let m = has_any_marker(siblings, ["package.json", "next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "next_cache", marker: mk }) }
+        return .None
+    }
+    if eq_name(dir_name, "dist", ci) {
+        let m = has_any_marker(siblings, ["package.json", "tsconfig.json", "pyproject.toml", "setup.py", "vite.config.ts", "vite.config.js", "vite.config.mjs"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "dist", marker: mk }) }
+        return .None
+    }
+    if eq_name(dir_name, "build", ci) {
+        let m = has_any_marker(siblings, ["package.json", "CMakeLists.txt", "build.gradle", "build.gradle.kts", "pyproject.toml", "Makefile", "meson.build"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "build", marker: mk }) }
+        return .None
+    }
+    if eq_name(dir_name, ".turbo", ci) {
+        let m = has_any_marker(siblings, ["package.json", "turbo.json"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "turbo_cache", marker: mk }) }
+        return .None
+    }
+    if eq_name(dir_name, ".blood", ci) {
+        let m = has_any_marker(siblings, ["package.blood", "workspace.blood"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "blood_cache", marker: mk }) }
+        return .None
+    }
+    if eq_name(dir_name, ".nuxt", ci)
+        || eq_name(dir_name, ".svelte-kit", ci)
+        || eq_name(dir_name, ".astro", ci)
+        || eq_name(dir_name, ".vite", ci)
+        || eq_name(dir_name, ".parcel-cache", ci)
+    {
+        let m = has_any_marker(siblings, ["package.json"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "js_cache", marker: mk }) }
+        return .None
+    }
+    if eq_name(dir_name, "__pycache__", ci)
+        || eq_name(dir_name, ".pytest_cache", ci)
+        || eq_name(dir_name, ".mypy_cache", ci)
+        || eq_name(dir_name, ".ruff_cache", ci)
+    {
+        let m = has_any_marker(siblings, ["pyproject.toml", "setup.py", "setup.cfg", "pytest.ini"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "python_cache", marker: mk }) }
+        if has_py_file {
+            return .Some(MarkerMatch { kind: "python_cache", marker: "*.py" })
+        }
+        return .None
+    }
+    if eq_name(dir_name, ".gradle", ci) {
+        let m = has_any_marker(siblings, ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "gradle_cache", marker: mk }) }
+        return .None
+    }
+    if eq_name(dir_name, ".zig-cache", ci) || eq_name(dir_name, "zig-out", ci) {
+        let m = has_any_marker(siblings, ["build.zig"], ci)
+        if m is .Some(mk) { return .Some(MarkerMatch { kind: "zig_cache", marker: mk }) }
+        return .None
+    }
+    .None
+}
+
+test "marker proves node_modules and rust target" {
+    let sib1: Vec<str> = ["package.json", "src", "node_modules"]
+    let m1 = match_sibling_artifact("node_modules", sib1, false, false)
+    assert m1 is .Some(hit) && hit.kind == "node_modules" && hit.marker == "package.json"
+
+    let sib2: Vec<str> = ["Cargo.toml", "src", "target"]
+    let m2 = match_sibling_artifact("target", sib2, false, false)
+    assert m2 is .Some(hit) && hit.kind == "rust_target" && hit.marker == "Cargo.toml"
+
+    let sib3: Vec<str> = ["package.blood", ".blood"]
+    let m3 = match_sibling_artifact(".blood", sib3, false, false)
+    assert m3 is .Some(hit) && hit.kind == "blood_cache" && hit.marker == "package.blood"
+}
+
+test "unmarked decoy dirs do not match" {
+    let sib: Vec<str> = ["README.md", "notes.txt", "target", "node_modules", "dist", "build", ".blood"]
+    assert match_sibling_artifact("target", sib, false, false).is_none()
+    assert match_sibling_artifact("node_modules", sib, false, false).is_none()
+    assert match_sibling_artifact("dist", sib, false, false).is_none()
+    assert match_sibling_artifact("build", sib, false, false).is_none()
+    assert match_sibling_artifact(".blood", sib, false, false).is_none()
+}

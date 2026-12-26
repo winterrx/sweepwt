@@ -1,0 +1,58 @@
+/* Read-only Linux platform helpers for sweepwt. */
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stddef.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <sys/resource.h>
+
+#ifndef IOPRIO_WHO_PROCESS
+#define IOPRIO_WHO_PROCESS 1
+#endif
+#ifndef IOPRIO_CLASS_BE
+#define IOPRIO_CLASS_BE 2
+#endif
+#ifndef IOPRIO_CLASS_IDLE
+#define IOPRIO_CLASS_IDLE 3
+#endif
+#ifndef IOPRIO_CLASS_SHIFT
+#define IOPRIO_CLASS_SHIFT 13
+#endif
+
+int32_t sweepwt_set_low_io_prio(void) {
+#ifdef SYS_ioprio_set
+    /* Try IDLE class first; fall back to lowest best-effort (BE, 7) if unprivileged. */
+    long rc = syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, (IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT));
+    if (rc == 0) {
+        return 0;
+    }
+    rc = syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | 7);
+    if (rc == 0) {
+        return 0;
+    }
+#endif
+    /* Fallback: slightly lower CPU nice value within unprivileged range. */
+    (void)setpriority(PRIO_PROCESS, 0, 10);
+    return 0;
+}
+
+int32_t sweepwt_clear_low_io_prio(void) {
+    return 0;
+}
+
+/* Unused Windows symbol stubs (never called on Linux). */
+int32_t sweepwt_win_stat_root(const uint8_t *p, size_t n, uint64_t *vol_out) {
+    (void)p; (void)n; if (vol_out) *vol_out = 0; return -1;
+}
+int32_t sweepwt_win_exists(const uint8_t *p, size_t n) {
+    (void)p; (void)n; return 0;
+}
+uint64_t sweepwt_win_dir_open(const uint8_t *p, size_t n, uint64_t *vol_out, int32_t *err_out) {
+    (void)p; (void)n; if (vol_out) *vol_out = 0; if (err_out) *err_out = 3; return 0;
+}
+int32_t sweepwt_win_dir_read_chunk(uint64_t handle, uint8_t *out, size_t cap, uint64_t *written_out) {
+    (void)handle; (void)out; (void)cap; if (written_out) *written_out = 0; return -1;
+}
+void sweepwt_win_dir_close(uint64_t handle) {
+    (void)handle;
+}
