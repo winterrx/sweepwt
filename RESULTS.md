@@ -1,9 +1,9 @@
 # RESULTS.md — `sweepwt`
 
 - **Blood toolchain**: `blood 0.0.23` (Windows x86-64 `#5451f8f8`; Linux x86-64 `#304e45c1`, Ubuntu clang 18.1.3)
-- **Optimization branch (`opt`)**: `before = 2577f87`, `after = a8d24f0`, structured benchmark data in [`bench/opt.json`](bench/opt.json).
+- **Optimization branch (`opt`)**: `before = 296c201`, `after = 2aa7619`, structured benchmark data in [`bench/opt.json`](bench/opt.json).
 
-## 0. Optimization Round Summary (`2577f87` -> `a8d24f0`)
+## 0. Optimization Round Summary (`296c201` -> `2aa7619`)
 
 | Task | Machine | Threads | `old` (median) | `before` (median) | `after` (median) | Speedup vs `before` | Equal Output |
 |---|---|---:|---:|---:|---:|---:|:---:|
@@ -28,10 +28,10 @@
 
 Generated pnpm-style hard-link corpus: **27,010 file entries** (`12,010` unique files + `15,000` hard links across shared store + artifacts). Warm cache, 5 runs each:
 
-| Build | Threads | Median (ms) | Range (ms) | Speedup vs `a7b0326` | Notes |
+| Build | Threads | Median (ms) | Range (ms) | Speedup vs `d2214cc` | Notes |
 |---|---:|---:|---:|---:|---|
-| Baseline (`a7b0326`, unconditional `NtOpenFile` per file) | 2 | 448.4 | 436.2..474.7 | 1.00x | Exact `files=12010`, `hl_dedup=15000` |
-| Baseline (`a7b0326`, unconditional `NtOpenFile` per file) | 4 | 275.9 | 268.2..300.6 | 1.00x | Exact `reclaim=2,560,000`, `shared_hl=8,192,000` |
+| Baseline (`d2214cc`, unconditional `NtOpenFile` per file) | 2 | 448.4 | 436.2..474.7 | 1.00x | Exact `files=12010`, `hl_dedup=15000` |
+| Baseline (`d2214cc`, unconditional `NtOpenFile` per file) | 4 | 275.9 | 268.2..300.6 | 1.00x | Exact `reclaim=2,560,000`, `shared_hl=8,192,000` |
 | Pass 1 (`try_record_existing` dedup before `NtOpenFile` + skip `.git`) | 2 | 234.0 | 228.5..245.1 | 1.92x | Skips `NtOpenFile` on all duplicate hard links |
 | Pass 1 (`try_record_existing` dedup before `NtOpenFile` + skip `.git`) | 4 | 175.9 | 168.4..190.2 | 1.57x | Same exact byte & hard-link counts |
 | **Final (`try_record_existing` + `NtQueryInformationByName(FileStatInformation)` + fast ASCII widen)** | 2 | **114.1** | 107.1..172.3 | **3.93x** | Single-syscall stat (no handle open/close); `scan.py` 13/13 exact |
@@ -67,7 +67,7 @@ No private file paths are reported. Both real runs executed on Pass 1 (before ad
 - Reclaimable totals by type: `rust_target` (7, `1.08 GiB`), `node_modules` (282, `1.04 GiB` exclusive + `9.22 GiB` shared hard links), `dist` (45, `262.8 MiB`), `next_cache` (4, `57.1 MiB`), `js_cache` (1, `10.9 MiB`), `turbo_cache` (68, `4.4 MiB`), `python_cache` (22, `4.2 MiB`).
 - `last_written_s` date distribution (top 10 dates, UTC): `2026-12-18` (125), `2026-12-15` (98), `2026-12-16` (78), `2026-12-19` (43), `2026-12-20` (40), `2026-12-17` (12), `2026-12-25` (7), `2026-12-14` (5), `2026-12-23` (5), `2026-12-24` (4) — zero bogus "today (`2026-12-26`)" access-time stamps.
 
-## 4. Linux x86-64 Benchmarks (from commit `4b9d452`, sandbox: 4 vCPU, 8 GiB RAM, Ubuntu 24.04)
+## 4. Linux x86-64 Benchmarks (from commit `7a064e3`, sandbox: 4 vCPU, 8 GiB RAM, Ubuntu 24.04)
 
 Tool versions: `du` 9.4, `dust` 1.1.1, `gdu` 6.0.0, `git` 2.43.0.
 Corpus: 80 projects, 128,520 file entries (100,520 unique + 28,000 hard links, 3,212 dirs, 320 artifacts). 5 runs each via `/usr/bin/time -v`:
@@ -98,7 +98,7 @@ Cold-cache timing is storage-I/O-bound and varies across hosts/series (an indepe
 ## 5. Verification Evidence (Windows x86-64, latest commit)
 
 - **Blood checks**: `blood check --all-errors`, `blood lint` (`0` findings), `blood test` (`12/12` passed).
-- **`tests/new_checks.py`** (failed 5/8 on `a7b0326`; **8/8 PASS** now):
+- **`tests/new_checks.py`** (failed 5/8 on `d2214cc`; **8/8 PASS** now):
   - `1a/1b`: `last_written_s` uses old file write time (ignores newer access time) and is unchanged across repeated scans.
   - `2a/2b`: default `worktrees` lists top-level worktrees only (`1`, not `2`); parent with clean detached submodule at recorded pushed commit classifies as `nothing-unsaved-found`.
   - `4a/4b/4c/4d`: `--check-remote` reports `same commit` (`nothing-unsaved-found`), `gone` (`unknown`), `ahead` (`nothing-unsaved-found`), and blocks unsafe local filter with `0` marker files.
