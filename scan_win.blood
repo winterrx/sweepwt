@@ -10,15 +10,6 @@ priv fn has_inner_pyvenv_win(dir_path: str) -> bool needs { PlatformSys } {
     PlatformSys.win_exists(cfg) != 0
 }
 
-priv fn is_dot_git_bytes_ci(raw: [u8], start: u64, end: u64) -> bool {
-    if end - start != 4 { return false }
-    if raw[start] != '.' { return false }
-    let c1 = raw[start + 1]
-    let c2 = raw[start + 2]
-    let c3 = raw[start + 3]
-    (c1 == 'g' || c1 == 'G') && (c2 == 'i' || c2 == 'I') && (c3 == 't' || c3 == 'T')
-}
-
 /// High-speed native Windows scanner using `NtQueryDirectoryFile`.
 /// Deduplicates hard-linked `FileId`s BEFORE calling `NtOpenFile` (`win_stat_child`),
 /// skips per-file opens inside `.git`, uses write time (`LastWriteTime`) only, and never
@@ -71,6 +62,8 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.F
     }
 
     let hardlinks = HardlinkTable.new()?
+    let bloom = PlatformSys.bloom_new()
+    defer PlatformSys.bloom_free(bloom)
     let work_ch = std.sync.Channel.unbounded<DirJob>()
     defer std.sync.Channel.release(move work_ch)
     let pending = std.sync.Atomic.new(init_jobs.len())
@@ -90,7 +83,7 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.F
         let totals = WorkerTotals {}
         let local_deltas: Map<u64, ArtifactDelta> = Map.new()
         let local_stack: Vec<DirJob> = []
-        let chunk_buf: Vec<u8> = Vec.filled<u8>(65536, 0u8)
+        let chunk_buf: Vec<u8> = Vec.filled<u8>(262144, 0u8)
 
         loop {
             let cur_opt: Option<DirJob> = if !local_stack.is_empty() {
@@ -134,8 +127,7 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.F
 
             totals.scanned_dirs += 1
             let check_markers = job.artifact_id == 0 && !job.in_git
-            let sibling_names: Vec<str> = []
-            let has_py_file = false
+            let marker_mask: u32 = 0u32
             let dir_has_git = false
             let dir_had_err = false
             let pending_dirs: Vec<PendingWinSubdir> = []
@@ -146,9 +138,18 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.F
             let dir_cloud: u64 = 0
             let dir_max_written_s: i64 = 0
 
+            let stat_files_flag: u32 = if job.in_git { 0u32 } else { 1u32 }
+            let skip_names_flag: u32 = if check_markers { 0u32 } else { 1u32 }
             loop {
                 let written: u64 = 0
-                let status = PlatformSys.win_dir_read_chunk(handle, mut chunk_buf.slice_mut(0, 65536), mut written)
+                let status = PlatformSys.win_dir_read_chunk_ex(
+                    handle,
+                    mut chunk_buf.slice_mut(0, 262144),
+                    mut written,
+                    bloom,
+                    stat_files_flag,
+                    skip_names_flag,
+                )
                 if status < 0 {
                     totals.read_errors += 1
                     dir_had_err = true
@@ -159,14 +160,15 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.F
                 }
                 let raw = chunk_buf.view_of()
                 let off: u64 = 0
-                while off + 40 <= written {
+                while off + 48 <= written {
                     let file_id = std.bytes.load_u64_le(raw, off + 0)
                     let logical = std.bytes.load_u64_le(raw, off + 8)
                     let alloc = std.bytes.load_u64_le(raw, off + 16)
                     let written_s = std.bytes.load_u64_le(raw, off + 24).to_i64()
-                    let flags = std.bytes.load_u32_le(raw, off + 32)
-                    let name_len = std.bytes.load_u32_le(raw, off + 36).to_u64()
-                    let name_start = off + 40
+                    let nlink = std.bytes.load_u64_le(raw, off + 32)
+                    let flags = std.bytes.load_u32_le(raw, off + 40)
+                    let name_len = std.bytes.load_u32_le(raw, off + 44).to_u64()
+                    let name_start = off + 48
                     let name_end = name_start + name_len
                     if name_end > written {
                         totals.read_errors += 1
@@ -175,16 +177,12 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.F
                     }
                     off = name_end
 
-                    if is_dot_git_bytes_ci(raw, name_start, name_end) {
+                    if (flags & WIN_FLAG_IS_DOT_GIT) != 0 {
                         dir_has_git = true
                     }
 
-                    if check_markers {
-                        let nm = std.text.from_utf8_lossy(raw[name_start..name_end])
-                        if ends_with_ci(nm, ".py", true) {
-                            has_py_file = true
-                        }
-                        sibling_names.push(move nm)
+                    if check_markers && name_len > 0 {
+                        marker_mask |= marker_bit_from_bytes(raw, name_start, name_end, true)
                     }
 
                     if (flags & (WIN_FLAG_REPARSE_MOUNT | WIN_FLAG_REPARSE_LINK)) != 0 {
@@ -213,19 +211,29 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.F
                             continue
                         }
                         let valid_fid = file_id != 0 && file_id != 0xFFFF_FFFF_FFFF_FFFF
-                        let fk = FileKey { dev: dir_vol, ino_lo: file_id, ino_hi: 0 }
-                        // Fast path: if this FileId is already a known hard link, skip NtOpenFile!
-                        if valid_fid && hardlinks.try_record_existing(fk, job.artifact_id, written_s) {
-                            continue
-                        }
-                        let need_comp: u32 = if (flags & WIN_FLAG_NEED_COMPRESSED) != 0 { 1u32 } else { 0u32 }
-                        let nlink: u64 = 1
-                        // Inside .git metadata (not a reclaimable artifact), skip per-file NtOpenFile unless compressed.
-                        if !job.in_git || need_comp != 0 {
-                            let _ = PlatformSys.win_stat_child(handle, raw[name_start..name_end], need_comp, mut logical, mut alloc, mut nlink)
-                        }
-                        if nlink > 1 && valid_fid {
+                        if nlink == 0 {
+                            // Bloom hit: check HardlinkTable in Blood; only stat on rare false positive.
+                            let fk = FileKey { dev: dir_vol, ino_lo: file_id, ino_hi: 0 }
+                            if valid_fid && hardlinks.try_record_existing(fk, job.artifact_id, written_s) {
+                                continue
+                            }
+                            let need_comp: u32 = if (flags & WIN_FLAG_NEED_COMPRESSED) != 0 { 1u32 } else { 0u32 }
+                            let nl: u64 = 1
+                            if (!job.in_git || need_comp != 0) && name_len > 0 {
+                                let _ = PlatformSys.win_stat_child(handle, raw[name_start..name_end], need_comp, mut logical, mut alloc, mut nl)
+                            }
+                            if nl > 1 && valid_fid {
+                                hardlinks.record(fk, nl, logical, alloc, job.artifact_id, written_s)
+                                PlatformSys.bloom_set(bloom, file_id)
+                            } else {
+                                dir_files += 1
+                                dir_logical += logical
+                                dir_alloc += alloc
+                            }
+                        } else if nlink > 1 && valid_fid {
+                            let fk = FileKey { dev: dir_vol, ino_lo: file_id, ino_hi: 0 }
                             hardlinks.record(fk, nlink, logical, alloc, job.artifact_id, written_s)
+                            PlatformSys.bloom_set(bloom, file_id)
                         } else {
                             dir_files += 1
                             dir_logical += logical
@@ -258,7 +266,7 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.F
                         if has_inner_pyvenv_win(child_path) {
                             child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: "python_venv", marker: "pyvenv.cfg", git_root: cur_git_root.clone(), init_last_written_s: pd.last_written_s })
                         }
-                    } else if match_sibling_artifact(pd.name, sibling_names, has_py_file, true) is .Some(hit) {
+                    } else if match_sibling_artifact_mask(pd.name, marker_mask, true) is .Some(hit) {
                         child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: hit.kind, marker: hit.marker, git_root: cur_git_root.clone(), init_last_written_s: pd.last_written_s })
                     }
                 }

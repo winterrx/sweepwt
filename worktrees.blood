@@ -33,15 +33,18 @@ priv struct RemoteHeadsResult {
 
 /// Cached per-`common_dir` git facts shared across linked worktrees and shared submodules.
 priv struct CommonDirCacheEntry {
+    pub refs_loaded: bool = false
     pub has_stash: Option<bool> = .None
     pub main_unpushed_all: Option<i64> = .None
-    pub pushed_oids: Map<str, bool> = Map.new()
+    pub oid_unpushed: Map<str, i64> = Map.new()
+    pub commit_ts: Map<str, i64> = Map.new()
     pub remote_heads: Map<str, RemoteHeadsResult> = Map.new()
 }
 
 priv struct DiscoveredWt {
     pub path: str
     pub last_file_activity_s: i64
+    pub git_is_dir: bool
     pub nested_paths: Vec<str>
 }
 
@@ -206,31 +209,53 @@ priv fn parse_ls_files_v_stage(
     let sparse_cnt: u64 = 0
     let subs: Vec<SubmoduleRef> = []
 
-    for raw_l in raw.lines() {
-        let l = strip_cr(raw_l)
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n {
+        let line_start = pos
+        while pos < n && raw.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n { pos += 1 }
+        if line_end > line_start && raw.byte(line_end - 1) == '\r' {
+            line_end -= 1
+        }
+        let line_len = line_end - line_start
         // Format: "<tag> <mode> <oid> <stage>\t<rel_path>"
-        if l.len() < 12 || l.byte(1) != ' ' { continue }
-        let tag = l.byte(0)
+        if line_len < 12 || raw.byte(line_start + 1) != ' ' { continue }
+        let tag = raw.byte(line_start)
+        let is_assume = tag >= 'a' && tag <= 'z'
+        let is_skip = tag == 'S'
+        let is_sub = raw.byte(line_start + 2) == '1'
+            && raw.byte(line_start + 3) == '6'
+            && raw.byte(line_start + 4) == '0'
+            && raw.byte(line_start + 5) == '0'
+            && raw.byte(line_start + 6) == '0'
+            && raw.byte(line_start + 7) == '0'
+            && raw.byte(line_start + 8) == ' '
+
+        if is_assume {
+            assume_cnt += 1
+        }
+        if !is_skip && !is_sub {
+            continue
+        }
+
         let tab_idx: Option<u64> = .None
-        for i in 2..l.len() {
-            if l.byte(i) == '\t' {
+        for i in (line_start + 2)..line_end {
+            if raw.byte(i) == '\t' {
                 tab_idx = .Some(i)
                 break
             }
         }
         let .Some(ti) = tab_idx else { continue }
-        let meta = {
-            let v: view str = l[2..ti]
-            v.to_owned()
-        }
         let rel = {
-            let v: view str = l[(ti + 1)..]
+            let v: view str = raw[(ti + 1)..line_end]
             v.to_owned()
         }
 
-        if tag >= 'a' && tag <= 'z' {
-            assume_cnt += 1
-        } else if tag == 'S' {
+        if is_skip {
             if !is_sparse {
                 skip_cnt += 1
             } else {
@@ -241,9 +266,19 @@ priv fn parse_ls_files_v_stage(
             }
         }
 
-        if meta.starts_with("160000 ") {
-            let parts = meta.split(" ")
-            let oid = if parts.len() >= 2 { parts[1].clone() } else { "" }
+        if is_sub {
+            // "<tag> 160000 <oid> <stage>\t<rel_path>" -> oid starts at line_start + 9
+            let oid_start = line_start + 9
+            let oid_end = oid_start
+            while oid_end < ti && raw.byte(oid_end) != ' ' {
+                oid_end += 1
+            }
+            let oid = if oid_end > oid_start {
+                let ov: view str = raw[oid_start..oid_end]
+                ov.to_owned()
+            } else {
+                ""
+            }
             subs.push(SubmoduleRef { rel_path: rel, recorded_oid: oid })
         }
     }
@@ -257,7 +292,7 @@ priv fn parse_ls_files_v_stage(
     }
 }
 
-priv fn is_proven_build_ignored_entry(wt_path: str, rel_entry: str) -> bool needs { std.sys.Fs, PlatformSys } {
+priv fn is_proven_build_ignored_entry(wt_path: str, rel_entry: str, mut dir_masks: Map<str, u32>) -> bool needs { std.sys.Fs, PlatformSys } {
     let clean = strip_trailing_slashes(rel_entry)
     if clean.is_empty() { return false }
     let ci = std.os.windows()
@@ -287,18 +322,26 @@ priv fn is_proven_build_ignored_entry(wt_path: str, rel_entry: str) -> bool need
     } else {
         join_child_path(wt_path, parent_rel.replace("/", if ci { "\\" } else { "/" }))
     }
-    let list_res = try std.sys.Fs.list(parent_dir)
-    let entries = match list_res {
-        .Ok(v) => v,
-        .Err(_) => { return false },
+    let mask = match dir_masks.lookup(parent_dir) {
+        .Some(m) => m,
+        .None => {
+            let list_res = try std.sys.Fs.list(parent_dir)
+            let computed: u32 = match list_res {
+                .Ok(entries) => {
+                    let mm: u32 = 0u32
+                    for e in entries {
+                        let nb = std.bytes.of_str(e.name)
+                        mm |= marker_bit_from_bytes(nb.view_of(), 0, nb.len(), ci)
+                    }
+                    mm
+                },
+                .Err(_) => 0u32,
+            }
+            dir_masks.insert(parent_dir.clone(), computed)
+            computed
+        },
     }
-    let siblings: Vec<str> = []
-    let has_py = false
-    for e in entries {
-        if ends_with_ci(e.name, ".py", ci) { has_py = true }
-        siblings.push(e.name.clone())
-    }
-    match_sibling_artifact(leaf, siblings, has_py, ci).is_some()
+    match_sibling_artifact_mask(leaf, mask, ci).is_some()
 }
 
 priv fn check_git_state_files(git_dir: str, common_dir: str, is_linked_or_sub: bool) -> Vec<str> needs { std.sys.Fs, PlatformSys } {
@@ -362,6 +405,96 @@ priv fn parse_rev_list_count(out: std.sys.Output) -> Option<i64> {
     }
 }
 
+/// Preloads `refs/stash`, branch/remote commit timestamps, and remote-tip pushed OIDs
+/// in ONE `git for-each-ref` call per `common_dir`, avoiding separate `refs/stash`,
+/// `git log -1`, and tip `git rev-list` spawns across linked worktrees.
+priv fn ensure_common_refs_loaded(
+    cache_mu: view std.sync.Mutex<std.SecureMap<str, CommonDirCacheEntry>>,
+    norm_common: str,
+    git_exe: str,
+    clean_env: [str],
+    wt_path: str,
+) needs { std.sys.Process } {
+    let already = cache_mu.with { mut m =>
+        if m.get_view_str(norm_common) is .Some(e) { e.refs_loaded } else { false }
+    }
+    if already { return }
+    let res = run_git_safe(
+        git_exe,
+        clean_env,
+        wt_path,
+        ["for-each-ref", "--format=%(refname)\t%(objectname)\t%(committerdate:unix)", "refs/heads", "refs/remotes", "refs/stash"],
+    )
+    if res is .Ok(out) && git_exit_zero(out.status) {
+        let found_stash = false
+        let ts_map: Map<str, i64> = Map.new()
+        let rem_oids: Vec<str> = []
+        let raw = out.stdout
+        let n = raw.len()
+        let pos: u64 = 0
+        while pos < n {
+            let ls = pos
+            while pos < n && raw.byte(pos) != '\n' { pos += 1 }
+            let le = pos
+            if pos < n { pos += 1 }
+            if le > ls && raw.byte(le - 1) == '\r' { le -= 1 }
+            if le <= ls { continue }
+            let t1: Option<u64> = .None
+            let t2: Option<u64> = .None
+            for i in ls..le {
+                if raw.byte(i) == '\t' {
+                    if t1.is_none() { t1 = .Some(i) }
+                    else { t2 = .Some(i); break }
+                }
+            }
+            if t1 is .Some(i1) && t2 is .Some(i2) && i1 > ls && i2 > i1 + 1 {
+                let refname = {
+                    let v: view str = raw[ls..i1]
+                    v.to_owned()
+                }
+                let oid = {
+                    let v: view str = raw[(i1 + 1)..i2]
+                    v.to_owned()
+                }
+                if refname == "refs/stash" {
+                    found_stash = true
+                } else if refname.starts_with("refs/remotes/") {
+                    rem_oids.push(oid.clone())
+                }
+                if i2 + 1 < le {
+                    let ts_s = {
+                        let v: view str = raw[(i2 + 1)..le]
+                        v.to_owned()
+                    }
+                    let ts_opt: Option<i64> = try std.num.parse_i64(ts_s)
+                    if ts_opt is .Some(tv) && tv > 0 {
+                        ts_map.insert(oid, tv)
+                    }
+                }
+            }
+        }
+        cache_mu.with { mut m =>
+            let entry = m.get_cloned_str(norm_common) ?? CommonDirCacheEntry {}
+            entry.refs_loaded = true
+            entry.has_stash = .Some(found_stash)
+            for pair in ts_map.entries() {
+                let (k, v) = pair
+                entry.commit_ts.insert(k.clone(), v)
+            }
+            for ro in move rem_oids {
+                entry.oid_unpushed.insert(move ro, 0)
+            }
+            m.insert(norm_common.clone(), move entry)
+        }
+    } else {
+        cache_mu.with { mut m =>
+            let entry = m.get_cloned_str(norm_common) ?? CommonDirCacheEntry {}
+            entry.refs_loaded = true
+            m.insert(norm_common.clone(), move entry)
+        }
+    }
+}
+
 priv fn cached_has_stash(
     cache_mu: view std.sync.Mutex<std.SecureMap<str, CommonDirCacheEntry>>,
     norm_common: str,
@@ -409,16 +542,16 @@ priv fn cached_main_unpushed_all(
     cnt_opt
 }
 
-priv fn cached_oid_is_pushed(
+priv fn cached_oid_unpushed(
     cache_mu: view std.sync.Mutex<std.SecureMap<str, CommonDirCacheEntry>>,
     norm_common: str,
     oid: str,
     git_exe: str,
     clean_env: [str],
     wt_path: str,
-) -> Option<bool> needs { std.sys.Process } {
-    let cached: Option<bool> = cache_mu.with { mut m =>
-        if m.get_view_str(norm_common) is .Some(e) { e.pushed_oids.lookup(oid) } else { .None }
+) -> Option<i64> needs { std.sys.Process } {
+    let cached: Option<i64> = cache_mu.with { mut m =>
+        if m.get_view_str(norm_common) is .Some(e) { e.oid_unpushed.lookup(oid) } else { .None }
     }
     if cached is .Some(v) { return .Some(v) }
     let res = run_git_safe(git_exe, clean_env, wt_path, ["rev-list", "--count", oid.clone(), "--not", "--remotes"])
@@ -426,18 +559,45 @@ priv fn cached_oid_is_pushed(
         .Ok(o) => parse_rev_list_count(o),
         .Err(_) => .None,
     }
-    match cnt_opt {
-        .Some(cnt) => {
-            let pushed = cnt == 0
-            cache_mu.with { mut m =>
-                let entry = m.get_cloned_str(norm_common) ?? CommonDirCacheEntry {}
-                entry.pushed_oids.insert(oid.clone(), pushed)
-                m.insert(norm_common.clone(), move entry)
-            }
-            .Some(pushed)
-        },
-        .None => .None,
+    if cnt_opt is .Some(cnt) {
+        cache_mu.with { mut m =>
+            let entry = m.get_cloned_str(norm_common) ?? CommonDirCacheEntry {}
+            entry.oid_unpushed.insert(oid.clone(), cnt)
+            m.insert(norm_common.clone(), move entry)
+        }
     }
+    cnt_opt
+}
+
+priv fn cached_commit_ts(
+    cache_mu: view std.sync.Mutex<std.SecureMap<str, CommonDirCacheEntry>>,
+    norm_common: str,
+    oid: str,
+    git_exe: str,
+    clean_env: [str],
+    wt_path: str,
+) -> i64 needs { std.sys.Process } {
+    let cached: Option<i64> = cache_mu.with { mut m =>
+        if m.get_view_str(norm_common) is .Some(e) { e.commit_ts.lookup(oid) } else { .None }
+    }
+    if cached is .Some(v) { return v }
+    let ts: i64 = 0
+    let log_res = run_git_safe(git_exe, clean_env, wt_path, ["log", "-1", "--format=%ct"])
+    if log_res is .Ok(lo) && git_exit_zero(lo.status) {
+        let trimmed = lo.stdout.trim()
+        if !trimmed.is_empty() {
+            let ts_opt: Option<i64> = try std.num.parse_i64(trimmed)
+            if ts_opt is .Some(v) { ts = v }
+        }
+    }
+    if ts > 0 {
+        cache_mu.with { mut m =>
+            let entry = m.get_cloned_str(norm_common) ?? CommonDirCacheEntry {}
+            entry.commit_ts.insert(oid.clone(), ts)
+            m.insert(norm_common.clone(), move entry)
+        }
+    }
+    ts
 }
 
 priv fn cached_ls_remote_heads(
@@ -586,14 +746,22 @@ priv fn inspect_worktree_inner(
     let norm_common = normalize_cmp_path(common_dir)
     let is_linked = !is_submodule && (norm_git != norm_common)
 
+    // Preload refs/stash, branch commit timestamps, and remote-tip OIDs once per common_dir.
+    if !is_submodule {
+        ensure_common_refs_loaded(cache_mu, norm_common, git_exe, clean_env, wt_path)
+    }
+
     // 3. Check in-progress state files
     let state_issues = check_git_state_files(git_dir, common_dir, is_linked || is_submodule)
 
-    // 4. Run status with --untracked-files=all --ignored=matching --ignore-submodules=none -c core.trustctime=true
+    // 4. Run status with --untracked-files=all --ignored=matching --ignore-submodules=dirty -c core.trustctime=true.
+    // Using --ignore-submodules=dirty avoids spawning child `git status` inside hundreds of submodules
+    // (before their configs are RCE-audited, and even when the parent already has local unsaved work);
+    // Step 11 audits every submodule after config RCE checks whenever the parent is not already unsaved.
     let st_res = run_git_safe(git_exe, clean_env, wt_path, [
         "-c", "core.trustctime=true",
         "status", "--porcelain=v2", "--branch",
-        "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none",
+        "--untracked-files=all", "--ignored=matching", "--ignore-submodules=dirty",
     ])
     let st_out = match st_res {
         .Ok(o) => o,
@@ -608,8 +776,9 @@ priv fn inspect_worktree_inner(
     }
 
     let ignored_non_build: Vec<str> = []
+    let dir_masks: Map<str, u32> = Map.new()
     for ig in ps.ignored_paths {
-        if !is_proven_build_ignored_entry(wt_path, ig) {
+        if !is_proven_build_ignored_entry(wt_path, ig, mut dir_masks) {
             ignored_non_build.push(ig.clone())
         }
     }
@@ -719,20 +888,10 @@ priv fn inspect_worktree_inner(
                 .None => { rev_list_ok = false },
             }
         } else if is_linked {
-            // Linked worktree without valid remote upstream (e.g. detached or no upstream)
-            match cached_oid_is_pushed(cache_mu, norm_common, ps.head_oid, git_exe, clean_env, wt_path) {
-                .Some(is_pushed) => {
-                    if is_pushed {
-                        unpushed = 0
-                    } else {
-                        let hr = run_git_safe(git_exe, clean_env, wt_path, ["rev-list", "--count", "HEAD", "--not", "--remotes"])
-                        let hc_opt: Option<i64> = match hr { .Ok(o) => parse_rev_list_count(o), .Err(_) => .None }
-                        match hc_opt {
-                            .Some(hc) => { unpushed = hc },
-                            .None => { rev_list_ok = false },
-                        }
-                    }
-                },
+            // Linked worktree without valid remote upstream (e.g. detached or no upstream):
+            // one cached rev-list returns the exact unpushed count (never spawns twice!).
+            match cached_oid_unpushed(cache_mu, norm_common, ps.head_oid, git_exe, clean_env, wt_path) {
+                .Some(hc) => { unpushed = hc },
                 .None => { rev_list_ok = false },
             }
         } else {
@@ -758,17 +917,11 @@ priv fn inspect_worktree_inner(
         }
     }
 
-    // 9. Last commit timestamp (only needed for top-level worktrees, skip for submodule summary)
-    let last_commit_s: i64 = 0
-    if !is_submodule && ps.head_oid != "(initial)" {
-        let log_res = run_git_safe(git_exe, clean_env, wt_path, ["log", "-1", "--format=%ct"])
-        if log_res is .Ok(lo) && git_exit_zero(lo.status) {
-            let trimmed = lo.stdout.trim()
-            if !trimmed.is_empty() {
-                let ts_opt: Option<i64> = try std.num.parse_i64(trimmed)
-                if ts_opt is .Some(ts) { last_commit_s = ts }
-            }
-        }
+    // 9. Last commit timestamp (cached per common_dir + head_oid; skip for submodule summary)
+    let last_commit_s: i64 = if !is_submodule && ps.head_oid != "(initial)" {
+        cached_commit_ts(cache_mu, norm_common, ps.head_oid, git_exe, clean_env, wt_path)
+    } else {
+        0
     }
 
     // 10. Local unsaved checks (compute before auditing nested/submodules so an already-dirty
@@ -949,16 +1102,36 @@ priv fn skip_wt_walk_build_dir(name: str, ci: bool) -> bool {
         || eq_name(name, "__pycache__", ci)
 }
 
-/// Junction-, symlink-, and mount-safe worktree discovery.
+priv struct WtWalkJob {
+    pub dir_path: str
+    pub root_dev: u64
+    pub depth: u64
+    pub owner_wt_p1: u64
+}
+
+priv struct WtWorkerOut {
+    pub max_written: Map<u64, i64>
+    pub denied_count: u64
+    pub denied_paths: Vec<str>
+}
+
+priv fn bump_local_max(mut m: Map<u64, i64>, key: u64, ts: i64) {
+    if key == 0 || ts <= 0 { return }
+    let prev = m.lookup(key) ?? 0
+    if ts > prev {
+        m.insert(key, ts)
+    }
+}
+
+/// Parallel junction-, symlink-, and mount-safe worktree discovery.
 /// Lists top-level worktrees by default (attaching nested repos/submodules to their parent
-/// and computing write-only `last_file_activity_s` in the same single pass).
-priv fn discover_worktrees(roots: [str], all_nested: bool, deadline_ns: u64) -> WtDiscovery needs { std.sys.Fs, std.sys.Random, PlatformSys } fails { std.sys.IoError, CliError } {
+/// and computing write-only `last_file_activity_s` in the same single pass across `threads`).
+priv fn discover_worktrees(roots: [str], all_nested: bool, threads: u64, deadline_ns: u64) -> WtDiscovery needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, PlatformSys } fails { std.sys.IoError, CliError } {
     let ci = std.os.windows()
     let seen_roots = std.SecureMap.new<FileKey, u8>()?
     let seen_root_paths = std.SecureMap.new<str, u8>()?
     let dedup_roots: Vec<str> = []
-    // Stack item: (dir_path, root_dev, depth, parent_wt_idx_plus_1)
-    let stack: Vec<(str, u64, u64, u64)> = []
+    let init_jobs: Vec<WtWalkJob> = []
 
     if std.os.target() is .Windows {
         let root_buf: Vec<u8> = Vec.filled<u8>(4096, 0u8)
@@ -988,7 +1161,7 @@ priv fn discover_worktrees(roots: [str], all_nested: bool, deadline_ns: u64) -> 
                 seen_root_paths.insert(resolved.clone(), 1u8)
             }
             dedup_roots.push(resolved.clone())
-            stack.push((resolved, vol, 0u64, 0u64))
+            init_jobs.push(WtWalkJob { dir_path: resolved, root_dev: vol, depth: 0, owner_wt_p1: 0 })
         }
     } else {
         for r in roots {
@@ -1013,187 +1186,296 @@ priv fn discover_worktrees(roots: [str], all_nested: bool, deadline_ns: u64) -> 
                 seen_root_paths.insert(resolved.clone(), 1u8)
             }
             dedup_roots.push(resolved.clone())
-            stack.push((resolved, st.dev, 0u64, 0u64))
+            init_jobs.push(WtWalkJob { dir_path: resolved, root_dev: st.dev, depth: 0, owner_wt_p1: 0 })
         }
     }
 
-    let items: Vec<DiscoveredWt> = []
-    let denied_count: u64 = 0
-    let denied_paths: Vec<str> = []
-    let timed_out = false
+    let work_ch = std.sync.Channel.unbounded<WtWalkJob>()
+    defer std.sync.Channel.release(move work_ch)
+    let pending = std.sync.Atomic.new(init_jobs.len())
+    for j in move init_jobs {
+        let _ = work_ch.try_send(move j)
+    }
+    let items_mu = std.sync.Mutex.new(Vec.new<DiscoveredWt>())
+    let timed_out_flag = std.sync.Atomic.new(0u64)
 
-    if std.os.target() is .Windows {
-        let chunk_buf: Vec<u8> = Vec.filled<u8>(65536, 0u8)
-        while (try stack.pop()).ok() is .Some(frame) {
-            if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
-                timed_out = true
-                break
-            }
-            let (dir_path, _root_dev, depth, owner_wt_p1) = frame
-            let dir_vol: u64 = 0
-            let open_err: i32 = 0
-            let h = PlatformSys.win_dir_open(dir_path, mut dir_vol, mut open_err)
-            if h == 0 {
-                if open_err == WIN_ERR_DENIED {
-                    denied_count += 1
-                    denied_paths.push(dir_path.clone())
-                }
-                continue
-            }
-            let has_git = false
-            let dir_max_written: i64 = 0
-            let subdirs: Vec<str> = []
+    let worker_outs = std.tasks.for_n_bounded(threads, threads) { _wid =>
+        let local_stack: Vec<WtWalkJob> = []
+        let local_max: Map<u64, i64> = Map.new()
+        let denied_count: u64 = 0
+        let denied_paths: Vec<str> = []
+
+        if std.os.target() is .Windows {
+            let chunk_buf: Vec<u8> = Vec.filled<u8>(262144, 0u8)
             loop {
-                let written: u64 = 0
-                let st = PlatformSys.win_dir_read_chunk(h, mut chunk_buf.slice_mut(0, 65536), mut written)
-                if st <= 0 || written == 0 { break }
-                let raw = chunk_buf.view_of()
-                let off: u64 = 0
-                while off + 40 <= written {
-                    let written_s = std.bytes.load_u64_le(raw, off + 24).to_i64()
-                    let flags = std.bytes.load_u32_le(raw, off + 32)
-                    let name_len = std.bytes.load_u32_le(raw, off + 36).to_u64()
-                    let ns = off + 40
-                    let ne = ns + name_len
-                    if ne > written { break }
-                    off = ne
-                    if (flags & (WIN_FLAG_REPARSE_LINK | WIN_FLAG_REPARSE_MOUNT | WIN_FLAG_CLOUD)) != 0 {
-                        continue
-                    }
-                    let nm = std.text.from_utf8_lossy(raw[ns..ne])
-                    if is_git_entry(nm, true) && ((flags & WIN_FLAG_DIR) != 0 || (flags & WIN_FLAG_FILE) != 0) {
-                        has_git = true
-                    } else if (flags & WIN_FLAG_DIR) != 0 {
-                        if written_s > dir_max_written { dir_max_written = written_s }
-                        if depth < MAX_DEPTH && !skip_wt_walk_build_dir(nm, true) {
-                            subdirs.push(move nm)
-                        }
-                    } else if (flags & WIN_FLAG_FILE) != 0 {
-                        if written_s > dir_max_written { dir_max_written = written_s }
-                    }
-                }
-            }
-            PlatformSys.win_dir_close(h)
-
-            let child_owner = owner_wt_p1
-            if has_git {
-                if owner_wt_p1 == 0 || all_nested {
-                    items.push(DiscoveredWt {
-                        path: dir_path.clone(),
-                        last_file_activity_s: dir_max_written,
-                        nested_paths: [],
-                    })
-                    if owner_wt_p1 == 0 {
-                        child_owner = items.len()
-                    } else {
-                        items[owner_wt_p1 - 1].nested_paths.push(dir_path.clone())
-                    }
+                let cur_opt: Option<WtWalkJob> = if !local_stack.is_empty() {
+                    (try local_stack.pop()).ok()
                 } else {
-                    items[owner_wt_p1 - 1].nested_paths.push(dir_path.clone())
+                    (try work_ch.recv()).ok()
                 }
-            }
-            if child_owner > 0 && dir_max_written > items[child_owner - 1].last_file_activity_s {
-                items[child_owner - 1].last_file_activity_s = dir_max_written
-            }
-            for sd in subdirs {
-                stack.push((join_child_path(dir_path, sd), dir_vol, depth + 1, child_owner))
-            }
-        }
-    } else {
-        while (try stack.pop()).ok() is .Some(frame) {
-            if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
-                timed_out = true
-                break
-            }
-            let (dir_path, root_dev, depth, owner_wt_p1) = frame
-            let entries_res = try std.sys.Fs.list(dir_path)
-            let entries = match entries_res {
-                .Ok(v) => v,
-                .Err(e) => {
-                    match e.kind {
-                        .Denied => {
-                            denied_count += 1
-                            denied_paths.push(dir_path.clone())
-                        },
-                        .NotFound | .NotDir => {},
-                        _ => {
-                            denied_count += 1
-                            denied_paths.push(dir_path.clone())
-                        },
+                let .Some(job) = cur_opt else { break }
+
+                if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
+                    timed_out_flag.store(1u64, .Relaxed)
+                    std.sync.Channel.close(work_ch)
+                    break
+                }
+
+                let dir_vol: u64 = 0
+                let open_err: i32 = 0
+                let h = PlatformSys.win_dir_open(job.dir_path, mut dir_vol, mut open_err)
+                if h == 0 {
+                    if open_err == WIN_ERR_DENIED {
+                        denied_count += 1
+                        denied_paths.push(job.dir_path.clone())
+                    }
+                    if pending.fetch_sub(1, .AcqRel) == 1 {
+                        std.sync.Channel.close(work_ch)
                     }
                     continue
-                },
-            }
-
-            let has_git = for e in entries {
-                if is_git_entry(e.name, ci) && (e.kind is .Dir || e.kind is .File) {
-                    break true
                 }
-            } else {
-                false
-            }
 
-            let dir_max_written: i64 = 0
-            let child_dirs: Vec<str> = []
-            for e in entries {
-                if e.kind is .Symlink || is_git_entry(e.name, ci) { continue }
-                let child = join_child_path(dir_path, e.name)
-                if e.kind is .File {
-                    if owner_wt_p1 > 0 || has_git {
-                        if (try std.sys.Fs.stat(child)) is .Ok(st) && !(st.kind is .Symlink) {
-                            let ms = st.modified.ns / 1_000_000_000
-                            if ms > dir_max_written { dir_max_written = ms }
+                let has_git_kind: u32 = 0u32
+                let dir_max_written: i64 = 0
+                let subdirs: Vec<str> = []
+                loop {
+                    let written: u64 = 0
+                    let st = PlatformSys.win_dir_read_wt(
+                        h,
+                        mut chunk_buf.slice_mut(0, 262144),
+                        mut written,
+                        mut has_git_kind,
+                        mut dir_max_written,
+                    )
+                    if st <= 0 || written == 0 { break }
+                    if job.depth < MAX_DEPTH {
+                        let raw = chunk_buf.view_of()
+                        let off: u64 = 0
+                        while off + 4 <= written {
+                            let name_len = std.bytes.load_u32_le(raw, off).to_u64()
+                            let ns = off + 4
+                            let ne = ns + name_len
+                            if ne > written { break }
+                            off = ne
+                            subdirs.push(std.text.from_utf8_lossy(raw[ns..ne]))
                         }
                     }
-                } else if e.kind is .Dir {
-                    if depth >= MAX_DEPTH || skip_wt_walk_build_dir(e.name, ci) { continue }
-                    let st_res = try std.sys.Fs.stat(child)
-                    match st_res {
-                        .Ok(st) => {
-                            if st.kind is .Symlink { continue }
-                            if root_dev != 0 && st.dev != 0 && st.dev != root_dev { continue }
-                            let ms = st.modified.ns / 1_000_000_000
-                            if ms > dir_max_written { dir_max_written = ms }
-                            child_dirs.push(child)
-                        },
-                        .Err(err) => {
-                            if err.kind is .Denied {
-                                denied_count += 1
-                                denied_paths.push(child)
-                            }
-                        },
-                    }
                 }
-            }
+                PlatformSys.win_dir_close(h)
 
-            let child_owner = owner_wt_p1
-            if has_git {
-                if owner_wt_p1 == 0 || all_nested {
-                    items.push(DiscoveredWt {
-                        path: dir_path.clone(),
-                        last_file_activity_s: dir_max_written,
-                        nested_paths: [],
-                    })
-                    if owner_wt_p1 == 0 {
-                        child_owner = items.len()
-                    } else {
-                        items[owner_wt_p1 - 1].nested_paths.push(dir_path.clone())
+                let has_git = has_git_kind != 0u32
+                let git_is_dir = has_git_kind == 2u32
+                let child_owner = job.owner_wt_p1
+                if has_git {
+                    child_owner = items_mu.with { mut items =>
+                        if job.owner_wt_p1 == 0 || all_nested {
+                            items.push(DiscoveredWt {
+                                path: job.dir_path.clone(),
+                                last_file_activity_s: dir_max_written,
+                                git_is_dir,
+                                nested_paths: [],
+                            })
+                            if job.owner_wt_p1 == 0 {
+                                items.len()
+                            } else {
+                                items[job.owner_wt_p1 - 1].nested_paths.push(job.dir_path.clone())
+                                job.owner_wt_p1
+                            }
+                        } else {
+                            items[job.owner_wt_p1 - 1].nested_paths.push(job.dir_path.clone())
+                            job.owner_wt_p1
+                        }
                     }
-                } else {
-                    items[owner_wt_p1 - 1].nested_paths.push(dir_path.clone())
+                }
+                bump_local_max(mut local_max, child_owner, dir_max_written)
+
+                if !subdirs.is_empty() {
+                    let _ = pending.fetch_add(subdirs.len(), .Release)
+                    let child_jobs: Vec<WtWalkJob> = Vec.with_capacity<WtWalkJob>(subdirs.len())
+                    for sd in move subdirs {
+                        child_jobs.push(WtWalkJob {
+                            dir_path: join_child_path(job.dir_path, sd),
+                            root_dev: dir_vol,
+                            depth: job.depth + 1,
+                            owner_wt_p1: child_owner,
+                        })
+                    }
+                    if threads > 1 && child_jobs.len() > 1 {
+                        let share = child_jobs.len() / 2
+                        for _ in 0..share {
+                            if (try child_jobs.pop()).ok() is .Some(cj) {
+                                let _ = work_ch.try_send(move cj)
+                            }
+                        }
+                    }
+                    for cj in move child_jobs {
+                        local_stack.push(move cj)
+                    }
+                }
+                if pending.fetch_sub(1, .AcqRel) == 1 {
+                    std.sync.Channel.close(work_ch)
                 }
             }
-            if child_owner > 0 && dir_max_written > items[child_owner - 1].last_file_activity_s {
-                items[child_owner - 1].last_file_activity_s = dir_max_written
+        } else {
+            loop {
+                let cur_opt: Option<WtWalkJob> = if !local_stack.is_empty() {
+                    (try local_stack.pop()).ok()
+                } else {
+                    (try work_ch.recv()).ok()
+                }
+                let .Some(job) = cur_opt else { break }
+
+                if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
+                    timed_out_flag.store(1u64, .Relaxed)
+                    std.sync.Channel.close(work_ch)
+                    break
+                }
+
+                let entries_res = try std.sys.Fs.list(job.dir_path)
+                let entries = match entries_res {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        match e.kind {
+                            .Denied => {
+                                denied_count += 1
+                                denied_paths.push(job.dir_path.clone())
+                            },
+                            .NotFound | .NotDir => {},
+                            _ => {
+                                denied_count += 1
+                                denied_paths.push(job.dir_path.clone())
+                            },
+                        }
+                        if pending.fetch_sub(1, .AcqRel) == 1 {
+                            std.sync.Channel.close(work_ch)
+                        }
+                        continue
+                    },
+                }
+
+                let has_git = false
+                let git_is_dir = false
+                for e in entries {
+                    if is_git_entry(e.name, ci) && (e.kind is .Dir || e.kind is .File) {
+                        has_git = true
+                        git_is_dir = e.kind is .Dir
+                        break
+                    }
+                }
+
+                let dir_max_written: i64 = 0
+                let child_dirs: Vec<str> = []
+                for e in entries {
+                    if e.kind is .Symlink || is_git_entry(e.name, ci) { continue }
+                    let child = join_child_path(job.dir_path, e.name)
+                    if e.kind is .File {
+                        if job.owner_wt_p1 > 0 || has_git {
+                            if (try std.sys.Fs.stat(child)) is .Ok(st) && !(st.kind is .Symlink) {
+                                let ms = st.modified.ns / 1_000_000_000
+                                if ms > dir_max_written { dir_max_written = ms }
+                            }
+                        }
+                    } else if e.kind is .Dir {
+                        if job.depth >= MAX_DEPTH || skip_wt_walk_build_dir(e.name, ci) { continue }
+                        let st_res = try std.sys.Fs.stat(child)
+                        match st_res {
+                            .Ok(st) => {
+                                if st.kind is .Symlink { continue }
+                                if job.root_dev != 0 && st.dev != 0 && st.dev != job.root_dev { continue }
+                                let ms = st.modified.ns / 1_000_000_000
+                                if ms > dir_max_written { dir_max_written = ms }
+                                child_dirs.push(child)
+                            },
+                            .Err(err) => {
+                                if err.kind is .Denied {
+                                    denied_count += 1
+                                    denied_paths.push(child)
+                                }
+                            },
+                        }
+                    }
+                }
+
+                let child_owner = job.owner_wt_p1
+                if has_git {
+                    child_owner = items_mu.with { mut items =>
+                        if job.owner_wt_p1 == 0 || all_nested {
+                            items.push(DiscoveredWt {
+                                path: job.dir_path.clone(),
+                                last_file_activity_s: dir_max_written,
+                                git_is_dir,
+                                nested_paths: [],
+                            })
+                            if job.owner_wt_p1 == 0 {
+                                items.len()
+                            } else {
+                                items[job.owner_wt_p1 - 1].nested_paths.push(job.dir_path.clone())
+                                job.owner_wt_p1
+                            }
+                        } else {
+                            items[job.owner_wt_p1 - 1].nested_paths.push(job.dir_path.clone())
+                            job.owner_wt_p1
+                        }
+                    }
+                }
+                bump_local_max(mut local_max, child_owner, dir_max_written)
+
+                if !child_dirs.is_empty() {
+                    let _ = pending.fetch_add(child_dirs.len(), .Release)
+                    let child_jobs: Vec<WtWalkJob> = Vec.with_capacity<WtWalkJob>(child_dirs.len())
+                    for cd in move child_dirs {
+                        child_jobs.push(WtWalkJob {
+                            dir_path: move cd,
+                            root_dev: job.root_dev,
+                            depth: job.depth + 1,
+                            owner_wt_p1: child_owner,
+                        })
+                    }
+                    if threads > 1 && child_jobs.len() > 1 {
+                        let share = child_jobs.len() / 2
+                        for _ in 0..share {
+                            if (try child_jobs.pop()).ok() is .Some(cj) {
+                                let _ = work_ch.try_send(move cj)
+                            }
+                        }
+                    }
+                    for cj in move child_jobs {
+                        local_stack.push(move cj)
+                    }
+                }
+                if pending.fetch_sub(1, .AcqRel) == 1 {
+                    std.sync.Channel.close(work_ch)
+                }
             }
-            for cd in move child_dirs {
-                stack.push((move cd, root_dev, depth + 1, child_owner))
+        }
+
+        WtWorkerOut { max_written: local_max, denied_count, denied_paths }
+    }
+
+    let items = std.sync.Mutex.into_inner(move items_mu)
+    let denied_count: u64 = 0
+    let denied_paths: Vec<str> = []
+    for wo in move worker_outs {
+        denied_count += wo.denied_count
+        for dp in move wo.denied_paths {
+            denied_paths.push(move dp)
+        }
+        for pair in wo.max_written.entries() {
+            let (owner_p1, ts) = pair
+            if owner_p1 > 0 && owner_p1 <= items.len() {
+                if ts > items[owner_p1 - 1].last_file_activity_s {
+                    items[owner_p1 - 1].last_file_activity_s = ts
+                }
             }
         }
     }
 
+    for it in mut items {
+        it.nested_paths.sort()
+    }
     items.sort_by { a, b => a.path.cmp(b.path) }
     denied_paths.sort()
+    let timed_out = timed_out_flag.load(.Relaxed) != 0
     WtDiscovery { roots: dedup_roots, items, denied_count, denied_paths, timed_out }
 }
 
@@ -1201,7 +1483,7 @@ pub fn run_worktrees(opts: WorktreesOpts) -> WorktreeReport needs { std.sys.Env,
     let start_ns = std.perf.now_ns()
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let deadline_ns: u64 = if opts.timeout_s > 0 { start_ns + opts.timeout_s * 1_000_000_000 } else { 0 }
-    let disc = discover_worktrees(opts.roots, opts.all_nested, deadline_ns)?
+    let disc = discover_worktrees(opts.roots, opts.all_nested, opts.threads, deadline_ns)?
 
     let git_exe_opt = resolve_git_executable()
     let clean_env = build_safe_git_env()
@@ -1209,7 +1491,16 @@ pub fn run_worktrees(opts: WorktreesOpts) -> WorktreeReport needs { std.sys.Env,
     let cache_mu = std.sync.Mutex.new(std.SecureMap.new<str, CommonDirCacheEntry>()?)
 
     let timed_out_flag = std.sync.Atomic.new(if disc.timed_out { 1u64 } else { 0u64 })
+    // Schedule main repos (`.git` directory) first so slow main-repo inspections overlap with
+    // linked worktrees across the worker pool; final results are sorted by path for determinism.
     let items = disc.items
+    items.sort_by { a, b =>
+        if a.git_is_dir != b.git_is_dir {
+            if a.git_is_dir { .Less } else { .Greater }
+        } else {
+            a.path.cmp(b.path)
+        }
+    }
     let results = std.tasks.for_n_bounded(items.len(), opts.threads) { idx =>
         let item = items[idx]
         if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
@@ -1226,6 +1517,7 @@ pub fn run_worktrees(opts: WorktreesOpts) -> WorktreeReport needs { std.sys.Env,
             }
         }
     }
+    results.sort_by { a, b => a.path.cmp(b.path) }
 
     let _ = std.sync.Mutex.into_inner(move cache_mu)
 

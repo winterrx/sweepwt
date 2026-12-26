@@ -46,9 +46,11 @@ priv fn new_shard() -> HardlinkShard needs { std.sys.Random } fails { std.sys.Io
     }
 }
 
-/// Sharded SipHash-keyed hard-link tracker (8 shards) with O(1) in-place updates
-/// (zero cloning on hard-link hits).
+/// Sharded SipHash-keyed hard-link tracker (16 shards) with O(1) in-place updates
+/// (zero cloning on hard-link hits) and an atomic count fast-path that skips mutex
+/// locks completely when no hard links have been observed yet.
 pub linear struct HardlinkTable {
+    priv hl_count: std.sync.Atomic<u64>
     priv s0: std.sync.Mutex<HardlinkShard>
     priv s1: std.sync.Mutex<HardlinkShard>
     priv s2: std.sync.Mutex<HardlinkShard>
@@ -57,10 +59,19 @@ pub linear struct HardlinkTable {
     priv s5: std.sync.Mutex<HardlinkShard>
     priv s6: std.sync.Mutex<HardlinkShard>
     priv s7: std.sync.Mutex<HardlinkShard>
+    priv s8: std.sync.Mutex<HardlinkShard>
+    priv s9: std.sync.Mutex<HardlinkShard>
+    priv s10: std.sync.Mutex<HardlinkShard>
+    priv s11: std.sync.Mutex<HardlinkShard>
+    priv s12: std.sync.Mutex<HardlinkShard>
+    priv s13: std.sync.Mutex<HardlinkShard>
+    priv s14: std.sync.Mutex<HardlinkShard>
+    priv s15: std.sync.Mutex<HardlinkShard>
 }
 
 pub fn HardlinkTable.new() -> HardlinkTable needs { std.sys.Random } fails { std.sys.IoError } {
     HardlinkTable {
+        hl_count: std.sync.Atomic.new(0u64),
         s0: std.sync.Mutex.new(new_shard()?),
         s1: std.sync.Mutex.new(new_shard()?),
         s2: std.sync.Mutex.new(new_shard()?),
@@ -69,6 +80,14 @@ pub fn HardlinkTable.new() -> HardlinkTable needs { std.sys.Random } fails { std
         s5: std.sync.Mutex.new(new_shard()?),
         s6: std.sync.Mutex.new(new_shard()?),
         s7: std.sync.Mutex.new(new_shard()?),
+        s8: std.sync.Mutex.new(new_shard()?),
+        s9: std.sync.Mutex.new(new_shard()?),
+        s10: std.sync.Mutex.new(new_shard()?),
+        s11: std.sync.Mutex.new(new_shard()?),
+        s12: std.sync.Mutex.new(new_shard()?),
+        s13: std.sync.Mutex.new(new_shard()?),
+        s14: std.sync.Mutex.new(new_shard()?),
+        s15: std.sync.Mutex.new(new_shard()?),
     }
 }
 
@@ -114,14 +133,17 @@ priv fn try_hit_shard(
 }
 
 /// Fast-path lookup for Windows: if `k` is already a known hard-linked inode,
-/// records this hit in-place and returns `true` so the caller skips `NtOpenFile`.
+/// records this hit in-place and returns `true` so the caller skips per-file stat.
 pub fn HardlinkTable.try_record_existing(
     t: HardlinkTable,
     k: FileKey,
     artifact_id: u64,
     last_written_s: i64,
 ) -> bool {
-    let shard = (k.ino_lo ^ (k.ino_lo >> 16) ^ k.dev) & 7
+    if t.hl_count.load(.Relaxed) == 0 {
+        return false
+    }
+    let shard = (k.ino_lo ^ (k.ino_lo >> 16) ^ k.dev) & 15
     match shard {
         0 => try_hit_shard(t.s0, k, artifact_id, last_written_s),
         1 => try_hit_shard(t.s1, k, artifact_id, last_written_s),
@@ -130,7 +152,15 @@ pub fn HardlinkTable.try_record_existing(
         4 => try_hit_shard(t.s4, k, artifact_id, last_written_s),
         5 => try_hit_shard(t.s5, k, artifact_id, last_written_s),
         6 => try_hit_shard(t.s6, k, artifact_id, last_written_s),
-        _ => try_hit_shard(t.s7, k, artifact_id, last_written_s),
+        7 => try_hit_shard(t.s7, k, artifact_id, last_written_s),
+        8 => try_hit_shard(t.s8, k, artifact_id, last_written_s),
+        9 => try_hit_shard(t.s9, k, artifact_id, last_written_s),
+        10 => try_hit_shard(t.s10, k, artifact_id, last_written_s),
+        11 => try_hit_shard(t.s11, k, artifact_id, last_written_s),
+        12 => try_hit_shard(t.s12, k, artifact_id, last_written_s),
+        13 => try_hit_shard(t.s13, k, artifact_id, last_written_s),
+        14 => try_hit_shard(t.s14, k, artifact_id, last_written_s),
+        _ => try_hit_shard(t.s15, k, artifact_id, last_written_s),
     }
 }
 
@@ -182,7 +212,7 @@ pub fn HardlinkTable.record(
     artifact_id: u64,
     last_written_s: i64,
 ) {
-    let shard = (k.ino_lo ^ (k.ino_lo >> 16) ^ k.dev) & 7
+    let shard = (k.ino_lo ^ (k.ino_lo >> 16) ^ k.dev) & 15
     match shard {
         0 => record_in_shard(t.s0, k, nlink, logical, alloc, artifact_id, last_written_s),
         1 => record_in_shard(t.s1, k, nlink, logical, alloc, artifact_id, last_written_s),
@@ -191,7 +221,18 @@ pub fn HardlinkTable.record(
         4 => record_in_shard(t.s4, k, nlink, logical, alloc, artifact_id, last_written_s),
         5 => record_in_shard(t.s5, k, nlink, logical, alloc, artifact_id, last_written_s),
         6 => record_in_shard(t.s6, k, nlink, logical, alloc, artifact_id, last_written_s),
-        _ => record_in_shard(t.s7, k, nlink, logical, alloc, artifact_id, last_written_s),
+        7 => record_in_shard(t.s7, k, nlink, logical, alloc, artifact_id, last_written_s),
+        8 => record_in_shard(t.s8, k, nlink, logical, alloc, artifact_id, last_written_s),
+        9 => record_in_shard(t.s9, k, nlink, logical, alloc, artifact_id, last_written_s),
+        10 => record_in_shard(t.s10, k, nlink, logical, alloc, artifact_id, last_written_s),
+        11 => record_in_shard(t.s11, k, nlink, logical, alloc, artifact_id, last_written_s),
+        12 => record_in_shard(t.s12, k, nlink, logical, alloc, artifact_id, last_written_s),
+        13 => record_in_shard(t.s13, k, nlink, logical, alloc, artifact_id, last_written_s),
+        14 => record_in_shard(t.s14, k, nlink, logical, alloc, artifact_id, last_written_s),
+        _ => record_in_shard(t.s15, k, nlink, logical, alloc, artifact_id, last_written_s),
+    }
+    if t.hl_count.load(.Relaxed) == 0 {
+        t.hl_count.store(1u64, .Relaxed)
     }
 }
 
@@ -203,7 +244,8 @@ priv fn drain_shard(move m: std.sync.Mutex<HardlinkShard>, mut out: Vec<Hardlink
 }
 
 pub fn HardlinkTable.into_records(move t: HardlinkTable) -> Vec<HardlinkRec> {
-    let HardlinkTable { s0, s1, s2, s3, s4, s5, s6, s7 } = t
+    let HardlinkTable { hl_count, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 } = t
+    let _ = hl_count
     let out: Vec<HardlinkRec> = []
     drain_shard(move s0, mut out)
     drain_shard(move s1, mut out)
@@ -213,6 +255,14 @@ pub fn HardlinkTable.into_records(move t: HardlinkTable) -> Vec<HardlinkRec> {
     drain_shard(move s5, mut out)
     drain_shard(move s6, mut out)
     drain_shard(move s7, mut out)
+    drain_shard(move s8, mut out)
+    drain_shard(move s9, mut out)
+    drain_shard(move s10, mut out)
+    drain_shard(move s11, mut out)
+    drain_shard(move s12, mut out)
+    drain_shard(move s13, mut out)
+    drain_shard(move s14, mut out)
+    drain_shard(move s15, mut out)
     out
 }
 

@@ -101,7 +101,7 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
         let totals = WorkerTotals {}
         let local_deltas: Map<u64, ArtifactDelta> = Map.new()
         let local_stack: Vec<DirJob> = []
-        let dent_buf = std.bytes.Bytes.with_capacity(65536)
+        let dent_buf = std.bytes.Bytes.with_capacity(262144)
         let stx = std.os.zero_statx()
 
         loop {
@@ -151,8 +151,7 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
 
             totals.scanned_dirs += 1
             let check_markers = job.artifact_id == 0 && !job.in_git
-            let sibling_names: Vec<str> = []
-            let has_py_file = false
+            let marker_mask: u32 = 0u32
             let dir_has_git = false
             let dir_had_err = false
             let pending_dirs: Vec<PendingSubdir> = []
@@ -163,7 +162,7 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
             let dir_max_last_s: i64 = 0
 
             let cur = std.os.DirCursor.new()
-            let chunk_cap: u64 = 65536
+            let chunk_cap: u64 = 262144
             loop {
                 let got_chunk = try cur.read_chunk(dir, mut dent_buf, chunk_cap)
                 match got_chunk {
@@ -206,11 +205,8 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                     }
 
                     if check_markers {
-                        let nm = std.text.from_utf8_lossy(dent_buf.view_range(dent.name_off, name_end))
-                        if nm.ends_with(".py") {
-                            has_py_file = true
-                        }
-                        sibling_names.push(move nm)
+                        let raw_n = dent_buf.view_range(dent.name_off, name_end)
+                        marker_mask |= marker_bit_from_bytes(raw_n, 0, dent.name_len, false)
                     }
 
                     if dent.dtype == LINUX_DT_LNK {
@@ -294,7 +290,7 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                         if has_inner_pyvenv_linux(child_path) {
                             child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: "python_venv", marker: "pyvenv.cfg", git_root: cur_git_root.clone(), init_last_written_s: pd.mtime_s })
                         }
-                    } else if match_sibling_artifact(pd.name, sibling_names, has_py_file, false) is .Some(hit) {
+                    } else if match_sibling_artifact_mask(pd.name, marker_mask, false) is .Some(hit) {
                         child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: hit.kind, marker: hit.marker, git_root: cur_git_root.clone(), init_last_written_s: pd.mtime_s })
                     }
                 }
