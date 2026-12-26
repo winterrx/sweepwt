@@ -1,7 +1,6 @@
 namespace sweepwt
 
 priv const LINUX_AT_NO_AUTOMOUNT: i32 = 2048
-priv const LINUX_STATX_ATIME: u32 = 32u32
 priv const LINUX_STATX_ATTR_MOUNT_ROOT: u64 = 0x2000u64
 
 priv const LINUX_DT_UNKNOWN: u8 = 0u8
@@ -41,7 +40,7 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
     }
 
     let statx_flags: i32 = std.os.AT_SYMLINK_NOFOLLOW | LINUX_AT_NO_AUTOMOUNT | std.os.AT_STATX_DONT_SYNC
-    let statx_mask: u32 = std.os.STATX_LITE_MTIME | LINUX_STATX_ATIME
+    let statx_mask: u32 = std.os.STATX_LITE_MTIME
 
     let seen_roots = std.SecureMap.new<FileKey, u8>()?
     let dedup_roots: Vec<str> = []
@@ -259,13 +258,14 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                             continue
                         }
                         if ftype == LINUX_S_IFREG {
-                            let last_s = if stx.atime_sec > stx.mtime_sec { stx.atime_sec } else { stx.mtime_sec }
-                            if last_s > dir_max_last_s {
-                                dir_max_last_s = last_s
+                            // Use write time (mtime) ONLY — never atime.
+                            let written_s = stx.mtime_sec
+                            if written_s > dir_max_last_s {
+                                dir_max_last_s = written_s
                             }
                             let alloc_b = stx.blocks * 512
                             if stx.nlink > 1 && stx.ino != 0 {
-                                hardlinks.record(FileKey { dev: stx.dev(), ino_lo: stx.ino, ino_hi: 0 }, stx.nlink.to_u64(), stx.size, alloc_b, job.artifact_id, last_s)
+                                hardlinks.record(FileKey { dev: stx.dev(), ino_lo: stx.ino, ino_hi: 0 }, stx.nlink.to_u64(), stx.size, alloc_b, job.artifact_id, written_s)
                             } else {
                                 dir_files += 1
                                 dir_logical += stx.size
@@ -292,10 +292,10 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                 if check_markers && !child_in_git && is_candidate_artifact_dir(pd.name, false) {
                     if is_inner_venv_candidate(pd.name, false) {
                         if has_inner_pyvenv_linux(child_path) {
-                            child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: "python_venv", marker: "pyvenv.cfg", git_root: cur_git_root.clone(), init_last_used_s: pd.mtime_s })
+                            child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: "python_venv", marker: "pyvenv.cfg", git_root: cur_git_root.clone(), init_last_written_s: pd.mtime_s })
                         }
                     } else if match_sibling_artifact(pd.name, sibling_names, has_py_file, false) is .Some(hit) {
-                        child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: hit.kind, marker: hit.marker, git_root: cur_git_root.clone(), init_last_used_s: pd.mtime_s })
+                        child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: hit.kind, marker: hit.marker, git_root: cur_git_root.clone(), init_last_written_s: pd.mtime_s })
                     }
                 }
                 subdirs.push(DirJob {
@@ -316,7 +316,7 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                     files: dir_files,
                     dirs: 1,
                     cloud_placeholders: 0,
-                    last_used_s: dir_max_last_s,
+                    last_written_s: dir_max_last_s,
                     contains_git: dir_has_git,
                     had_error: dir_had_err,
                     enqueued_dirs: sub_in_same_art,

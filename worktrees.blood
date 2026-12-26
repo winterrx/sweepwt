@@ -12,6 +12,39 @@ pub struct ParsedGitStatus {
     pub ignored_paths: Vec<str>
 }
 
+priv struct SubmoduleRef {
+    pub rel_path: str
+    pub recorded_oid: str
+}
+
+priv struct LsFilesResult {
+    pub ok: bool
+    pub assume_unchanged: u64
+    pub skip_worktree: u64
+    pub sparse_outside: u64
+    pub submodules: Vec<SubmoduleRef>
+}
+
+priv struct RemoteHeadsResult {
+    pub ok: bool
+    pub err_msg: str
+    pub heads: Map<str, str>
+}
+
+/// Cached per-`common_dir` git facts shared across linked worktrees and shared submodules.
+priv struct CommonDirCacheEntry {
+    pub has_stash: Option<bool> = .None
+    pub main_unpushed_all: Option<i64> = .None
+    pub pushed_oids: Map<str, bool> = Map.new()
+    pub remote_heads: Map<str, RemoteHeadsResult> = Map.new()
+}
+
+priv struct DiscoveredWt {
+    pub path: str
+    pub last_file_activity_s: i64
+    pub nested_paths: Vec<str>
+}
+
 priv fn strip_cr(line: str) -> str {
     if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
         let s: view str = line[0..(line.len() - 1)]
@@ -90,9 +123,7 @@ pub fn parse_git_status_v2(raw: str) -> Option<ParsedGitStatus> {
 
     for raw_line in lines {
         let line = strip_cr(raw_line)
-        if line.is_empty() {
-            continue
-        }
+        if line.is_empty() { continue }
         if line.starts_with("# branch.oid ") {
             let tail: view str = line[13..]
             head_oid = tail.trim()
@@ -109,9 +140,7 @@ pub fn parse_git_status_v2(raw: str) -> Option<ParsedGitStatus> {
         }
         if line.starts_with("# branch.upstream ") {
             let tail: view str = line[18..]
-            if !tail.trim().is_empty() {
-                has_upstream = true
-            }
+            if !tail.trim().is_empty() { has_upstream = true }
             continue
         }
         if line.starts_with("# branch.ab ") {
@@ -136,9 +165,7 @@ pub fn parse_git_status_v2(raw: str) -> Option<ParsedGitStatus> {
             has_ab = true
             continue
         }
-        if line.starts_with("# ") {
-            continue
-        }
+        if line.starts_with("# ") { continue }
         let first = line.byte(0)
         if first == '1' || first == '2' || first == 'u' {
             uncommitted += 1
@@ -154,9 +181,7 @@ pub fn parse_git_status_v2(raw: str) -> Option<ParsedGitStatus> {
         }
     }
 
-    if !has_oid || !has_head {
-        return .None
-    }
+    if !has_oid || !has_head { return .None }
     let upstream_gone = has_upstream && !has_ab
     .Some(ParsedGitStatus {
         head_oid,
@@ -171,11 +196,71 @@ pub fn parse_git_status_v2(raw: str) -> Option<ParsedGitStatus> {
     })
 }
 
+priv fn parse_ls_files_v_stage(
+    raw: str,
+    wt_path: str,
+    is_sparse: bool,
+) -> LsFilesResult needs { std.sys.Fs, PlatformSys } {
+    let assume_cnt: u64 = 0
+    let skip_cnt: u64 = 0
+    let sparse_cnt: u64 = 0
+    let subs: Vec<SubmoduleRef> = []
+
+    for raw_l in raw.lines() {
+        let l = strip_cr(raw_l)
+        // Format: "<tag> <mode> <oid> <stage>\t<rel_path>"
+        if l.len() < 12 || l.byte(1) != ' ' { continue }
+        let tag = l.byte(0)
+        let tab_idx: Option<u64> = .None
+        for i in 2..l.len() {
+            if l.byte(i) == '\t' {
+                tab_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(ti) = tab_idx else { continue }
+        let meta = {
+            let v: view str = l[2..ti]
+            v.to_owned()
+        }
+        let rel = {
+            let v: view str = l[(ti + 1)..]
+            v.to_owned()
+        }
+
+        if tag >= 'a' && tag <= 'z' {
+            assume_cnt += 1
+        } else if tag == 'S' {
+            if !is_sparse {
+                skip_cnt += 1
+            } else {
+                let disk_p = join_child_path(wt_path, rel.replace("/", if std.os.windows() { "\\" } else { "/" }))
+                if path_exists_any(disk_p) {
+                    sparse_cnt += 1
+                }
+            }
+        }
+
+        if meta.starts_with("160000 ") {
+            let parts = meta.split(" ")
+            let oid = if parts.len() >= 2 { parts[1].clone() } else { "" }
+            subs.push(SubmoduleRef { rel_path: rel, recorded_oid: oid })
+        }
+    }
+
+    LsFilesResult {
+        ok: true,
+        assume_unchanged: assume_cnt,
+        skip_worktree: skip_cnt,
+        sparse_outside: sparse_cnt,
+        submodules: subs,
+    }
+}
+
 priv fn is_proven_build_ignored_entry(wt_path: str, rel_entry: str) -> bool needs { std.sys.Fs, PlatformSys } {
     let clean = strip_trailing_slashes(rel_entry)
     if clean.is_empty() { return false }
     let ci = std.os.windows()
-    // Extract leaf name and parent relative directory
     let slash_idx: Option<u64> = .None
     for i in 0..clean.len() {
         if clean.byte(i) == '/' || clean.byte(i) == '\\' {
@@ -210,15 +295,13 @@ priv fn is_proven_build_ignored_entry(wt_path: str, rel_entry: str) -> bool need
     let siblings: Vec<str> = []
     let has_py = false
     for e in entries {
-        if ends_with_ci(e.name, ".py", ci) {
-            has_py = true
-        }
+        if ends_with_ci(e.name, ".py", ci) { has_py = true }
         siblings.push(e.name.clone())
     }
     match_sibling_artifact(leaf, siblings, has_py, ci).is_some()
 }
 
-priv fn check_git_state_files(git_dir: str, common_dir: str, is_linked: bool) -> Vec<str> needs { std.sys.Fs, PlatformSys } {
+priv fn check_git_state_files(git_dir: str, common_dir: str, is_linked_or_sub: bool) -> Vec<str> needs { std.sys.Fs, PlatformSys } {
     let issues: Vec<str> = []
     if path_exists_any(join_child_path(git_dir, "MERGE_HEAD")) {
         issues.push("merge in progress")
@@ -253,16 +336,13 @@ priv fn check_git_state_files(git_dir: str, common_dir: str, is_linked: bool) ->
             issues.push("worktree is locked: $trimmed")
         }
     }
-    // On a main repository, active linked worktrees depend on this repository's git common dir.
-    if !is_linked {
+    if !is_linked_or_sub {
         let wts_dir = join_child_path(common_dir, "worktrees")
         let list_res = try std.sys.Fs.list(wts_dir)
         if list_res is .Ok(entries) {
             let linked_cnt: u64 = 0
             for e in entries {
-                if e.kind is .Dir {
-                    linked_cnt += 1
-                }
+                if e.kind is .Dir { linked_cnt += 1 }
             }
             if linked_cnt > 0 {
                 issues.push("main repo owns $linked_cnt linked worktree(s)")
@@ -272,93 +352,151 @@ priv fn check_git_state_files(git_dir: str, common_dir: str, is_linked: bool) ->
     issues
 }
 
-priv fn compute_last_file_activity_s(wt_path: str) -> i64 needs { std.sys.Fs, std.os.Libc, PlatformSys } {
-    let ci = std.os.windows()
-    let max_s: i64 = 0
-    let visited: u64 = 0
-    let max_entries: u64 = 10000
-    let stack: Vec<(str, u64)> = [(wt_path.clone(), 0u64)]
-
-    if std.os.target() is .Windows {
-        let chunk_buf: Vec<u8> = Vec.filled<u8>(65536, 0u8)
-        while (try stack.pop()).ok() is .Some(item) {
-            if visited >= max_entries { break }
-            let (dir_p, depth) = item
-            let vol: u64 = 0
-            let err: i32 = 0
-            let h = PlatformSys.win_dir_open(dir_p, mut vol, mut err)
-            if h == 0 { continue }
-            loop {
-                let written: u64 = 0
-                let st = PlatformSys.win_dir_read_chunk(h, mut chunk_buf.slice_mut(0, 65536), mut written)
-                if st <= 0 || written == 0 { break }
-                let raw = chunk_buf.view_of()
-                let off: u64 = 0
-                while off + 48 <= written {
-                    let last_s = std.bytes.load_u64_le(raw, off + 24).to_i64()
-                    let flags = std.bytes.load_u32_le(raw, off + 40)
-                    let name_len = std.bytes.load_u32_le(raw, off + 44).to_u64()
-                    let ns = off + 48
-                    let ne = ns + name_len
-                    if ne > written { break }
-                    off = ne
-                    visited += 1
-                    if (flags & (WIN_FLAG_REPARSE_LINK | WIN_FLAG_REPARSE_MOUNT)) != 0 {
-                        continue
-                    }
-                    let nm = std.text.from_utf8_lossy(raw[ns..ne])
-                    if is_git_entry(nm, ci) { continue }
-                    if (flags & WIN_FLAG_FILE) != 0 {
-                        if last_s > max_s { max_s = last_s }
-                    } else if (flags & WIN_FLAG_DIR) != 0 && depth < 16 {
-                        if last_s > max_s { max_s = last_s }
-                        if !eq_name(nm, "node_modules", ci) && !eq_name(nm, "target", ci) {
-                            stack.push((join_child_path(dir_p, nm), depth + 1))
-                        }
-                    }
-                }
-            }
-            PlatformSys.win_dir_close(h)
-        }
-        return max_s
-    }
-
-    while (try stack.pop()).ok() is .Some(item) {
-        if visited >= max_entries { break }
-        let (dir_p, depth) = item
-        let list_res = try std.sys.Fs.list(dir_p)
-        let entries = match list_res {
-            .Ok(v) => v,
-            .Err(_) => { continue },
-        }
-        for e in entries {
-            visited += 1
-            if visited >= max_entries { break }
-            if e.kind is .Symlink || is_git_entry(e.name, ci) { continue }
-            let child = join_child_path(dir_p, e.name)
-            if (try std.sys.Fs.stat(child)) is .Ok(st) {
-                if st.kind is .Symlink { continue }
-                let ms = st.modified.ns / 1_000_000_000
-                if ms > max_s { max_s = ms }
-                if e.kind is .Dir && depth < 16 && !eq_name(e.name, "node_modules", ci) && !eq_name(e.name, "target", ci) {
-                    stack.push((child, depth + 1))
-                }
-            }
-        }
-    }
-    max_s
-}
-
 priv fn parse_rev_list_count(out: std.sys.Output) -> Option<i64> {
-    if !git_exit_zero(out.status) {
-        return .None
-    }
+    if !git_exit_zero(out.status) { return .None }
     let trimmed = out.stdout.trim()
     let opt: Option<u64> = try std.num.parse_u64(trimmed)
     match opt {
         .Some(v) => .Some(v.to_i64()),
         .None => .None,
     }
+}
+
+priv fn cached_has_stash(
+    cache_mu: view std.sync.Mutex<std.SecureMap<str, CommonDirCacheEntry>>,
+    norm_common: str,
+    git_exe: str,
+    clean_env: [str],
+    wt_path: str,
+) -> bool needs { std.sys.Process } {
+    let cached: Option<bool> = cache_mu.with { mut m =>
+        if m.get_view_str(norm_common) is .Some(e) { e.has_stash } else { .None }
+    }
+    if cached is .Some(v) { return v }
+    let res = run_git_safe(git_exe, clean_env, wt_path, ["rev-parse", "--verify", "--quiet", "refs/stash"])
+    let has_it = (res is .Ok(so)) && git_exit_zero(so.status)
+    cache_mu.with { mut m =>
+        let entry = m.get_cloned_str(norm_common) ?? CommonDirCacheEntry {}
+        entry.has_stash = .Some(has_it)
+        m.insert(norm_common.clone(), move entry)
+    }
+    has_it
+}
+
+priv fn cached_main_unpushed_all(
+    cache_mu: view std.sync.Mutex<std.SecureMap<str, CommonDirCacheEntry>>,
+    norm_common: str,
+    git_exe: str,
+    clean_env: [str],
+    wt_path: str,
+) -> Option<i64> needs { std.sys.Process } {
+    let cached: Option<i64> = cache_mu.with { mut m =>
+        if m.get_view_str(norm_common) is .Some(e) { e.main_unpushed_all } else { .None }
+    }
+    if cached is .Some(v) { return .Some(v) }
+    let res = run_git_safe(git_exe, clean_env, wt_path, ["rev-list", "--count", "HEAD", "--branches", "--tags", "--reflog", "--not", "--remotes"])
+    let cnt_opt: Option<i64> = match res {
+        .Ok(o) => parse_rev_list_count(o),
+        .Err(_) => .None,
+    }
+    if cnt_opt is .Some(cnt) {
+        cache_mu.with { mut m =>
+            let entry = m.get_cloned_str(norm_common) ?? CommonDirCacheEntry {}
+            entry.main_unpushed_all = .Some(cnt)
+            m.insert(norm_common.clone(), move entry)
+        }
+    }
+    cnt_opt
+}
+
+priv fn cached_oid_is_pushed(
+    cache_mu: view std.sync.Mutex<std.SecureMap<str, CommonDirCacheEntry>>,
+    norm_common: str,
+    oid: str,
+    git_exe: str,
+    clean_env: [str],
+    wt_path: str,
+) -> Option<bool> needs { std.sys.Process } {
+    let cached: Option<bool> = cache_mu.with { mut m =>
+        if m.get_view_str(norm_common) is .Some(e) { e.pushed_oids.lookup(oid) } else { .None }
+    }
+    if cached is .Some(v) { return .Some(v) }
+    let res = run_git_safe(git_exe, clean_env, wt_path, ["rev-list", "--count", oid.clone(), "--not", "--remotes"])
+    let cnt_opt: Option<i64> = match res {
+        .Ok(o) => parse_rev_list_count(o),
+        .Err(_) => .None,
+    }
+    match cnt_opt {
+        .Some(cnt) => {
+            let pushed = cnt == 0
+            cache_mu.with { mut m =>
+                let entry = m.get_cloned_str(norm_common) ?? CommonDirCacheEntry {}
+                entry.pushed_oids.insert(oid.clone(), pushed)
+                m.insert(norm_common.clone(), move entry)
+            }
+            .Some(pushed)
+        },
+        .None => .None,
+    }
+}
+
+priv fn cached_ls_remote_heads(
+    cache_mu: view std.sync.Mutex<std.SecureMap<str, CommonDirCacheEntry>>,
+    norm_common: str,
+    remote_name: str,
+    git_exe: str,
+    remote_env: [str],
+    wt_path: str,
+) -> RemoteHeadsResult needs { std.sys.Process } {
+    let cached_opt: Option<RemoteHeadsResult> = cache_mu.with { mut m =>
+        if m.get_view_str(norm_common) is .Some(e) {
+            e.remote_heads.lookup(remote_name)
+        } else {
+            .None
+        }
+    }
+    if cached_opt is .Some(res) { return res }
+
+    let ls_res = run_git_ls_remote_safe(git_exe, remote_env, wt_path, remote_name)
+    let result = match ls_res {
+        .Err(msg) => RemoteHeadsResult { ok: false, err_msg: msg, heads: Map.new() },
+        .Ok(out) => {
+            if !git_exit_zero(out.status) {
+                RemoteHeadsResult { ok: false, err_msg: "git ls-remote exited non-zero", heads: Map.new() }
+            } else {
+                let heads: Map<str, str> = Map.new()
+                for raw_l in out.stdout.lines() {
+                    let l = strip_cr(raw_l).trim()
+                    if l.is_empty() { continue }
+                    let tab_idx: Option<u64> = .None
+                    for i in 0..l.len() {
+                        if l.byte(i) == '\t' {
+                            tab_idx = .Some(i)
+                            break
+                        }
+                    }
+                    if tab_idx is .Some(ti) && ti > 0 && ti + 1 < l.len() {
+                        let oid_s = {
+                            let v: view str = l[0..ti]
+                            v.to_owned()
+                        }
+                        let ref_s = {
+                            let v: view str = l[(ti + 1)..]
+                            v.to_owned()
+                        }
+                        heads.insert(ref_s, oid_s)
+                    }
+                }
+                RemoteHeadsResult { ok: true, err_msg: "", heads }
+            }
+        },
+    }
+    cache_mu.with { mut m =>
+        let entry = m.get_cloned_str(norm_common) ?? CommonDirCacheEntry {}
+        entry.remote_heads.insert(remote_name.clone(), result.clone())
+        m.insert(norm_common.clone(), move entry)
+    }
+    result
 }
 
 priv fn unknown_entry(wt_path: str, reason: str, last_act: i64, notes: Vec<str>) -> WorktreeEntry {
@@ -375,6 +513,8 @@ priv fn unknown_entry(wt_path: str, reason: str, last_act: i64, notes: Vec<str>)
         has_upstream: false,
         classification: "unknown",
         reason: reason.clone(),
+        remote_status: "",
+        nested_count: 0,
         notes: notes.clone(),
         ignored_non_build: [],
         nested_issues: [],
@@ -383,15 +523,20 @@ priv fn unknown_entry(wt_path: str, reason: str, last_act: i64, notes: Vec<str>)
 
 priv fn inspect_worktree_inner(
     wt_path: str,
+    last_act_s: i64,
+    discovered_nested: [str],
     git_exe: str,
     clean_env: [str],
+    remote_env: [str],
+    check_remote: bool,
     now_s: i64,
     is_submodule: bool,
+    expected_sub_oid: str,
     sub_depth: u64,
-) -> WorktreeEntry needs { std.sys.Fs, std.sys.Process, std.os.Libc, PlatformSys } {
+    cache_mu: view std.sync.Mutex<std.SecureMap<str, CommonDirCacheEntry>>,
+) -> WorktreeEntry needs { std.sys.Fs, std.sys.Process, PlatformSys } {
     let notes: Vec<str> = []
-    let last_act_s = compute_last_file_activity_s(wt_path)
-    if last_act_s > 0 && now_s >= last_act_s && (now_s - last_act_s) < 86400 {
+    if !is_submodule && last_act_s > 0 && now_s >= last_act_s && (now_s - last_act_s) < 86400 {
         notes.push("files changed in last 24h (may be active)")
     }
 
@@ -407,7 +552,7 @@ priv fn inspect_worktree_inner(
         return unknown_entry(wt_path, "bare repository", last_act_s, notes)
     }
 
-    // 2. Verify repository identity: top-level MUST match the inspected directory!
+    // 2. Verify repository identity: top-level MUST match inspected directory!
     let rp_res = run_git_safe(git_exe, clean_env, wt_path, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"])
     let rp_out = match rp_res {
         .Ok(o) => o,
@@ -419,9 +564,7 @@ priv fn inspect_worktree_inner(
     let rp_lines: Vec<str> = []
     for rl in rp_out.stdout.lines() {
         let t = strip_cr(rl).trim()
-        if !t.is_empty() {
-            rp_lines.push(t)
-        }
+        if !t.is_empty() { rp_lines.push(t) }
     }
     if rp_lines.len() != 3 {
         return unknown_entry(wt_path, "unexpected git rev-parse output", last_act_s, notes)
@@ -439,9 +582,11 @@ priv fn inspect_worktree_inner(
         return unknown_entry(wt_path, "unusual config: core.trustctime=false (stat edits may be hidden)", last_act_s, notes)
     }
 
-    let is_linked = !is_submodule && (normalize_cmp_path(git_dir) != normalize_cmp_path(common_dir))
+    let norm_git = normalize_cmp_path(git_dir)
+    let norm_common = normalize_cmp_path(common_dir)
+    let is_linked = !is_submodule && (norm_git != norm_common)
 
-    // 3. Check in-progress state files (merge, rebase, cherry-pick, bisect, locked, active linked worktrees)
+    // 3. Check in-progress state files
     let state_issues = check_git_state_files(git_dir, common_dir, is_linked || is_submodule)
 
     // 4. Run status with --untracked-files=all --ignored=matching --ignore-submodules=none -c core.trustctime=true
@@ -462,7 +607,6 @@ priv fn inspect_worktree_inner(
         return unknown_entry(wt_path, "unparseable git status output", last_act_s, notes)
     }
 
-    // Filter ignored files against proven build folders
     let ignored_non_build: Vec<str> = []
     for ig in ps.ignored_paths {
         if !is_proven_build_ignored_entry(wt_path, ig) {
@@ -470,96 +614,143 @@ priv fn inspect_worktree_inner(
         }
     }
 
-    // 5. Check assume-unchanged, skip-worktree, and sparse checkout outside-pattern files via `git ls-files -v`
-    let assume_unchanged_cnt: u64 = 0
-    let skip_worktree_cnt: u64 = 0
-    let sparse_outside_cnt: u64 = 0
-    let ls_ok = true
-    let ls_res = run_git_safe(git_exe, clean_env, wt_path, ["ls-files", "-v"])
-    match ls_res {
-        .Ok(lo) => {
-            if !git_exit_zero(lo.status) {
-                ls_ok = false
-            } else {
-                for raw_l in lo.stdout.lines() {
-                    let l = strip_cr(raw_l)
-                    if l.len() < 3 || l.byte(1) != ' ' { continue }
-                    let tag = l.byte(0)
-                    let rel_v: view str = l[2..]
-                    let rel = rel_v.to_owned()
-                    if tag >= 'a' && tag <= 'z' {
-                        assume_unchanged_cnt += 1
-                    } else if tag == 'S' {
-                        if !cfg.is_sparse {
-                            skip_worktree_cnt += 1
-                        } else {
-                            let disk_p = join_child_path(wt_path, rel.replace("/", if std.os.windows() { "\\" } else { "/" }))
-                            if path_exists_any(disk_p) {
-                                sparse_outside_cnt += 1
-                            }
-                        }
-                    }
-                }
+    // Fast short-circuit for submodule summary when status/state already proves unsaved work
+    if is_submodule {
+        if !expected_sub_oid.is_empty() && ps.head_oid != expected_sub_oid {
+            return WorktreeEntry {
+                path: wt_path.clone(),
+                branch: ps.branch,
+                head_oid: ps.head_oid,
+                last_commit_s: 0,
+                last_file_activity_s: last_act_s,
+                is_linked: false,
+                uncommitted: ps.uncommitted,
+                untracked: ps.untracked,
+                unpushed: -1,
+                has_upstream: false,
+                classification: "has unsaved work",
+                reason: "HEAD differs from parent recorded commit",
+                remote_status: "",
+                nested_count: 0,
+                notes,
+                ignored_non_build,
+                nested_issues: [],
             }
-        },
-        .Err(_) => { ls_ok = false },
+        }
+        if ps.uncommitted > 0 || ps.untracked > 0 || !ignored_non_build.is_empty() || !state_issues.is_empty() {
+            let rs: Vec<str> = []
+            if ps.uncommitted > 0 { rs.push("${ps.uncommitted} uncommitted") }
+            if ps.untracked > 0 { rs.push("${ps.untracked} untracked") }
+            if !ignored_non_build.is_empty() { rs.push("${ignored_non_build.len()} ignored non-build") }
+            for si in state_issues { rs.push(si.clone()) }
+            return WorktreeEntry {
+                path: wt_path.clone(),
+                branch: ps.branch,
+                head_oid: ps.head_oid,
+                last_commit_s: 0,
+                last_file_activity_s: last_act_s,
+                is_linked: false,
+                uncommitted: ps.uncommitted,
+                untracked: ps.untracked,
+                unpushed: -1,
+                has_upstream: false,
+                classification: "has unsaved work",
+                reason: std.text.join(rs, "; "),
+                remote_status: "",
+                nested_count: 0,
+                notes,
+                ignored_non_build,
+                nested_issues: [],
+            }
+        }
     }
 
-    // 6. Verify upstream is a real remote-tracking ref (refs/remotes/...), not a local branch or pruned ref
+    // 5. Combined `git ls-files -v --stage`: checks assume-unchanged, skip-worktree, sparse outside, AND 160000 submodules in 1 call!
+    let ls_res_raw = run_git_safe(git_exe, clean_env, wt_path, ["ls-files", "-v", "--stage"])
+    let ls_res = match ls_res_raw {
+        .Ok(lo) => {
+            if git_exit_zero(lo.status) {
+                parse_ls_files_v_stage(lo.stdout, wt_path, cfg.is_sparse)
+            } else {
+                LsFilesResult { ok: false, assume_unchanged: 0, skip_worktree: 0, sparse_outside: 0, submodules: [] }
+            }
+        },
+        .Err(_) => LsFilesResult { ok: false, assume_unchanged: 0, skip_worktree: 0, sparse_outside: 0, submodules: [] },
+    }
+
+    // 6. Verify upstream is a real remote-tracking ref (refs/remotes/...)
     let valid_remote_upstream = false
     let local_upstream = false
     let upstream_deleted = ps.upstream_gone
+    let branch_remote = cfg.branch_remotes.lookup(ps.branch) ?? ""
+    let branch_merge = cfg.branch_merges.lookup(ps.branch) ?? ""
     if ps.has_upstream {
-        let up_res = run_git_safe(git_exe, clean_env, wt_path, ["rev-parse", "--symbolic-full-name", "--verify", "--quiet", "@{u}"])
-        if up_res is .Ok(uo) && git_exit_zero(uo.status) {
-            let full_ref = uo.stdout.trim()
-            if full_ref.starts_with("refs/remotes/") {
-                valid_remote_upstream = true
-            } else {
-                local_upstream = true
-            }
+        if branch_remote == "." {
+            local_upstream = true
+        } else if !branch_remote.is_empty() && !ps.upstream_gone {
+            // Fast path: config explicitly names a non-local remote and status resolved # branch.ab!
+            valid_remote_upstream = true
         } else {
-            upstream_deleted = true
+            let up_res = run_git_safe(git_exe, clean_env, wt_path, ["rev-parse", "--symbolic-full-name", "--verify", "--quiet", "@{u}"])
+            if up_res is .Ok(uo) && git_exit_zero(uo.status) {
+                let full_ref = uo.stdout.trim()
+                if full_ref.starts_with("refs/remotes/") {
+                    valid_remote_upstream = true
+                } else {
+                    local_upstream = true
+                }
+            } else {
+                upstream_deleted = true
+            }
         }
     }
 
-    // 7. Check unpushed commits
-    // Main repo & submodules: check HEAD + all local branches + tags + reflog against --remotes!
-    // Linked worktree: check its own HEAD against --remotes!
+    // 7. Check unpushed commits (using CommonDirCache!)
     let unpushed: i64 = -1
     let rev_list_ok = true
     if ps.head_oid != "(initial)" {
-        let head_unp_res = run_git_safe(git_exe, clean_env, wt_path, ["rev-list", "--count", "HEAD", "--not", "--remotes"])
-        let head_cnt_opt: Option<i64> = match head_unp_res {
-            .Ok(o) => parse_rev_list_count(o),
-            .Err(_) => .None,
-        }
-        match head_cnt_opt {
-            .Some(hc) => { unpushed = hc },
-            .None => { rev_list_ok = false },
-        }
-        if !is_linked {
-            let all_unp_res = run_git_safe(git_exe, clean_env, wt_path, ["rev-list", "--count", "--branches", "--tags", "--reflog", "--not", "--remotes"])
-            let all_cnt_opt: Option<i64> = match all_unp_res {
-                .Ok(o) => parse_rev_list_count(o),
-                .Err(_) => .None,
+        if is_linked && valid_remote_upstream && !upstream_deleted && ps.ahead >= 0 {
+            // # branch.ab already computed commits ahead of refs/remotes/...!
+            unpushed = ps.ahead
+        } else if is_submodule {
+            // One cached rev-list checks HEAD (even detached) + local branches/tags/reflog against --remotes!
+            match cached_main_unpushed_all(cache_mu, norm_common, git_exe, clean_env, wt_path) {
+                .Some(ac) => { unpushed = ac },
+                .None => { rev_list_ok = false },
             }
-            match all_cnt_opt {
-                .Some(ac) => {
-                    if ac > unpushed { unpushed = ac }
+        } else if is_linked {
+            // Linked worktree without valid remote upstream (e.g. detached or no upstream)
+            match cached_oid_is_pushed(cache_mu, norm_common, ps.head_oid, git_exe, clean_env, wt_path) {
+                .Some(is_pushed) => {
+                    if is_pushed {
+                        unpushed = 0
+                    } else {
+                        let hr = run_git_safe(git_exe, clean_env, wt_path, ["rev-list", "--count", "HEAD", "--not", "--remotes"])
+                        let hc_opt: Option<i64> = match hr { .Ok(o) => parse_rev_list_count(o), .Err(_) => .None }
+                        match hc_opt {
+                            .Some(hc) => { unpushed = hc },
+                            .None => { rev_list_ok = false },
+                        }
+                    }
                 },
                 .None => { rev_list_ok = false },
             }
-        }
-        if valid_remote_upstream && ps.ahead > unpushed {
-            unpushed = ps.ahead
+        } else {
+            // Main repository: one cached rev-list checks HEAD + branches + tags + reflog against --remotes!
+            match cached_main_unpushed_all(cache_mu, norm_common, git_exe, clean_env, wt_path) {
+                .Some(ac) => { unpushed = ac },
+                .None => { rev_list_ok = false },
+            }
+            if valid_remote_upstream && ps.ahead > unpushed {
+                unpushed = ps.ahead
+            }
         }
     }
 
-    // 8. Check stashes (refs/stash)
+    // 8. Check stashes (cached per common_dir!)
     let has_stash = false
-    let stash_res = run_git_safe(git_exe, clean_env, wt_path, ["rev-parse", "--verify", "--quiet", "refs/stash"])
-    if stash_res is .Ok(so) && git_exit_zero(so.status) {
+    let common_has_stash = cached_has_stash(cache_mu, norm_common, git_exe, clean_env, wt_path)
+    if common_has_stash {
         if is_linked {
             notes.push("main repository has stash entries")
         } else {
@@ -567,98 +758,111 @@ priv fn inspect_worktree_inner(
         }
     }
 
-    // 9. Last commit timestamp
+    // 9. Last commit timestamp (only needed for top-level worktrees, skip for submodule summary)
     let last_commit_s: i64 = 0
-    if ps.head_oid != "(initial)" {
+    if !is_submodule && ps.head_oid != "(initial)" {
         let log_res = run_git_safe(git_exe, clean_env, wt_path, ["log", "-1", "--format=%ct"])
         if log_res is .Ok(lo) && git_exit_zero(lo.status) {
             let trimmed = lo.stdout.trim()
             if !trimmed.is_empty() {
                 let ts_opt: Option<i64> = try std.num.parse_i64(trimmed)
-                if ts_opt is .Some(ts) {
-                    last_commit_s = ts
-                }
+                if ts_opt is .Some(ts) { last_commit_s = ts }
             }
         }
     }
 
-    // 10. Check submodules via `git ls-files --stage` (mode 160000), ignoring submodule.*.ignore settings
-    let nested_issues: Vec<str> = []
-    let sub_has_unsaved = false
-    let sub_has_unknown = false
-    let sub_check_ok = true
-    if sub_depth < 6 {
-        let stage_res = run_git_safe(git_exe, clean_env, wt_path, ["ls-files", "--stage"])
-        match stage_res {
-            .Ok(so) => {
-                if !git_exit_zero(so.status) {
-                    sub_check_ok = false
-                } else {
-                    for raw_l in so.stdout.lines() {
-                        let l = strip_cr(raw_l)
-                        if !l.starts_with("160000 ") { continue }
-                        let tab_idx: Option<u64> = .None
-                        for i in 0..l.len() {
-                            if l.byte(i) == '\t' {
-                                tab_idx = .Some(i)
-                                break
-                            }
-                        }
-                        let .Some(ti) = tab_idx else { continue }
-                        let rel_v: view str = l[(ti + 1)..]
-                        let sub_rel = rel_v.to_owned()
-                        let sub_path = join_child_path(wt_path, sub_rel.replace("/", if std.os.windows() { "\\" } else { "/" }))
-                        if !path_exists_any(sub_path) { continue }
-                        let sub_git = join_child_path(sub_path, ".git")
-                        if !path_exists_any(sub_git) {
-                            // Uninitialized submodule: only flag if directory contains files
-                            if (try std.sys.Fs.list(sub_path)) is .Ok(ents) && !ents.is_empty() {
-                                sub_has_unsaved = true
-                                nested_issues.push("uninitialized submodule '${sub_rel}' is non-empty")
-                            }
-                            continue
-                        }
-                        let sub_entry = inspect_worktree_inner(sub_path, git_exe, clean_env, now_s, true, sub_depth + 1)
-                        if sub_entry.classification == "has unsaved work" {
-                            sub_has_unsaved = true
-                            nested_issues.push("submodule '${sub_rel}': ${sub_entry.reason}")
-                        } else if sub_entry.classification != "nothing-unsaved-found" {
-                            sub_has_unknown = true
-                            nested_issues.push("submodule '${sub_rel}': ${sub_entry.reason}")
-                        }
-                    }
-                }
-            },
-            .Err(_) => { sub_check_ok = false },
-        }
-    }
-
-    // 11. Final strict conservative classification
+    // 10. Local unsaved checks (compute before auditing nested/submodules so an already-dirty
+    // top-level worktree can skip spawning git inside its submodules while still counting them).
     let unsaved_reasons: Vec<str> = []
     if ps.uncommitted > 0 { unsaved_reasons.push("${ps.uncommitted} uncommitted") }
     if ps.untracked > 0 { unsaved_reasons.push("${ps.untracked} untracked") }
     if unpushed > 0 { unsaved_reasons.push("${unpushed} unpushed") }
     if has_stash { unsaved_reasons.push("stash present") }
-    if assume_unchanged_cnt > 0 { unsaved_reasons.push("${assume_unchanged_cnt} assume-unchanged") }
-    if skip_worktree_cnt > 0 { unsaved_reasons.push("${skip_worktree_cnt} skip-worktree") }
-    if sparse_outside_cnt > 0 { unsaved_reasons.push("${sparse_outside_cnt} file(s) outside sparse patterns") }
+    if ls_res.assume_unchanged > 0 { unsaved_reasons.push("${ls_res.assume_unchanged} assume-unchanged") }
+    if ls_res.skip_worktree > 0 { unsaved_reasons.push("${ls_res.skip_worktree} skip-worktree") }
+    if ls_res.sparse_outside > 0 { unsaved_reasons.push("${ls_res.sparse_outside} file(s) outside sparse patterns") }
     if !ignored_non_build.is_empty() {
         let preview = ignored_non_build[0]
         unsaved_reasons.push("${ignored_non_build.len()} ignored non-build (${preview})")
     }
-    for si in state_issues {
-        unsaved_reasons.push(si.clone())
+    for si in state_issues { unsaved_reasons.push(si.clone()) }
+
+    // 11. Check submodules (160000 gitlinks) AND any other nested repos discovered on disk in summary form
+    let nested_issues: Vec<str> = []
+    let checked_nested_norms: Vec<str> = []
+    let sub_has_unsaved = false
+    let sub_has_unknown = false
+    let nested_total: u64 = 0
+    let parent_already_unsaved = !unsaved_reasons.is_empty()
+
+    if sub_depth < 6 {
+        for sub in ls_res.submodules {
+            let sub_path = join_child_path(wt_path, sub.rel_path.replace("/", if std.os.windows() { "\\" } else { "/" }))
+            if !path_exists_any(sub_path) { continue }
+            checked_nested_norms.push(normalize_cmp_path(sub_path))
+            nested_total += 1
+            if parent_already_unsaved { continue }
+            let sub_git = join_child_path(sub_path, ".git")
+            if !path_exists_any(sub_git) {
+                if (try std.sys.Fs.list(sub_path)) is .Ok(ents) && !ents.is_empty() {
+                    sub_has_unsaved = true
+                    nested_issues.push("uninitialized submodule '${sub.rel_path}' is non-empty")
+                }
+                continue
+            }
+            let sub_entry = inspect_worktree_inner(
+                sub_path, 0, [], git_exe, clean_env, remote_env, false, now_s,
+                true, sub.recorded_oid, sub_depth + 1, cache_mu,
+            )
+            if sub_entry.classification == "has unsaved work" {
+                sub_has_unsaved = true
+                nested_issues.push("submodule '${sub.rel_path}': ${sub_entry.reason}")
+            } else if sub_entry.classification != "nothing-unsaved-found" {
+                sub_has_unknown = true
+                nested_issues.push("submodule '${sub.rel_path}': ${sub_entry.reason}")
+            }
+        }
+
+        // Inspect any other nested repos/worktrees discovered under this worktree (e.g. .claude/worktrees, nested/, wts/corrupt)
+        for np in discovered_nested {
+            let np_norm = normalize_cmp_path(np)
+            if checked_nested_norms.contains(np_norm) { continue }
+            checked_nested_norms.push(np_norm.clone())
+            nested_total += 1
+            if parent_already_unsaved { continue }
+            let rel_disp = if np_norm.starts_with("${norm_wt}/") {
+                let rv: view str = np_norm[(norm_wt.len() + 1)..]
+                rv.to_owned()
+            } else {
+                np.clone()
+            }
+            let nest_entry = inspect_worktree_inner(
+                np, 0, [], git_exe, clean_env, remote_env, false, now_s,
+                false, "", sub_depth + 1, cache_mu,
+            )
+            if nest_entry.classification == "has unsaved work" {
+                sub_has_unsaved = true
+                nested_issues.push("nested repo '${rel_disp}': ${nest_entry.reason}")
+            } else if nest_entry.classification != "nothing-unsaved-found" {
+                sub_has_unknown = true
+                nested_issues.push("nested repo '${rel_disp}': ${nest_entry.reason}")
+            }
+        }
+        if parent_already_unsaved && nested_total > 0 {
+            notes.push("skipped ${nested_total} nested/submodule check(s) (parent already has unsaved work)")
+        }
     }
+
     if sub_has_unsaved {
-        unsaved_reasons.push("submodule has unsaved work")
+        unsaved_reasons.push("nested/submodule has unsaved work")
     }
 
     let (cls, reason) = if !unsaved_reasons.is_empty() {
         ("has unsaved work", std.text.join(unsaved_reasons, "; "))
-    } else if !ls_ok || !rev_list_ok || !sub_check_ok {
+    } else if !ls_res.ok || !rev_list_ok {
         ("unknown", "incomplete git inspection")
     } else if sub_has_unknown {
-        ("unknown", "submodule state unknown")
+        ("unknown", "nested/submodule state unknown")
     } else if cfg.expect_outside_sparse {
         ("unknown", "sparse.expectFilesOutsideOfPatterns is enabled")
     } else if ps.head_oid == "(initial)" {
@@ -671,10 +875,37 @@ priv fn inspect_worktree_inner(
         ("unknown", "upstream tracking branch is gone")
     } else if !is_submodule && !valid_remote_upstream {
         ("unknown", "no remote-tracking upstream branch")
-    } else if last_commit_s <= 0 {
+    } else if !is_submodule && last_commit_s <= 0 {
         ("unknown", "last commit time unavailable")
     } else {
         ("nothing-unsaved-found", "no local edits, stashes, hidden files, or unpushed commits found")
+    }
+
+    // 12. Optional `--check-remote`: ONLY when local class is `nothing-unsaved-found` (config passed safety check!)
+    let remote_status = ""
+    if check_remote && !is_submodule && cls == "nothing-unsaved-found" {
+        let rem_name = if !branch_remote.is_empty() { branch_remote } else { "origin" }
+        let want_ref = if !branch_merge.is_empty() {
+            if branch_merge.starts_with("refs/heads/") { branch_merge } else { "refs/heads/${branch_merge}" }
+        } else {
+            "refs/heads/${ps.branch}"
+        }
+        let rh = cached_ls_remote_heads(cache_mu, norm_common, rem_name, git_exe, remote_env, wt_path)
+        if !rh.ok {
+            remote_status = "remote check failed: ${rh.err_msg}"
+            cls = "unknown"
+            reason = remote_status.clone()
+        } else if rh.heads.lookup(want_ref) is .Some(remote_oid) {
+            if remote_oid == ps.head_oid {
+                remote_status = "remote branch exists at the same commit"
+            } else {
+                remote_status = "remote branch exists (ahead)"
+            }
+        } else {
+            remote_status = "remote branch gone"
+            cls = "unknown"
+            reason = "remote branch gone"
+        }
     }
 
     WorktreeEntry {
@@ -690,7 +921,9 @@ priv fn inspect_worktree_inner(
         has_upstream: valid_remote_upstream,
         classification: cls,
         reason,
-        notes: notes.clone(),
+        remote_status,
+        nested_count: nested_total,
+        notes,
         ignored_non_build,
         nested_issues,
     }
@@ -698,21 +931,34 @@ priv fn inspect_worktree_inner(
 
 priv struct WtDiscovery {
     pub roots: Vec<str>
-    pub paths: Vec<str>
+    pub items: Vec<DiscoveredWt>
     pub denied_count: u64
     pub denied_paths: Vec<str>
     pub timed_out: bool
 }
 
-/// Junction-, symlink-, and mount-safe worktree discovery using native platform walkers.
-/// Discovers all directories containing `.git` (file or dir), including nested repos and
-/// worktrees inside ignored folders (e.g. `.claude/worktrees`).
-priv fn discover_worktrees(roots: [str], deadline_ns: u64) -> WtDiscovery needs { std.sys.Fs, std.sys.Random, std.os.Libc, PlatformSys } fails { std.sys.IoError, CliError } {
+priv fn skip_wt_walk_build_dir(name: str, ci: bool) -> bool {
+    eq_name(name, ".git", ci)
+        || eq_name(name, "node_modules", ci)
+        || eq_name(name, "target", ci)
+        || eq_name(name, ".next", ci)
+        || eq_name(name, ".turbo", ci)
+        || eq_name(name, ".venv", ci)
+        || eq_name(name, "venv", ci)
+        || eq_name(name, ".blood", ci)
+        || eq_name(name, "__pycache__", ci)
+}
+
+/// Junction-, symlink-, and mount-safe worktree discovery.
+/// Lists top-level worktrees by default (attaching nested repos/submodules to their parent
+/// and computing write-only `last_file_activity_s` in the same single pass).
+priv fn discover_worktrees(roots: [str], all_nested: bool, deadline_ns: u64) -> WtDiscovery needs { std.sys.Fs, std.sys.Random, PlatformSys } fails { std.sys.IoError, CliError } {
     let ci = std.os.windows()
     let seen_roots = std.SecureMap.new<FileKey, u8>()?
     let seen_root_paths = std.SecureMap.new<str, u8>()?
     let dedup_roots: Vec<str> = []
-    let stack: Vec<(str, u64, u64)> = []
+    // Stack item: (dir_path, root_dev, depth, parent_wt_idx_plus_1)
+    let stack: Vec<(str, u64, u64, u64)> = []
 
     if std.os.target() is .Windows {
         let root_buf: Vec<u8> = Vec.filled<u8>(4096, 0u8)
@@ -742,7 +988,7 @@ priv fn discover_worktrees(roots: [str], deadline_ns: u64) -> WtDiscovery needs 
                 seen_root_paths.insert(resolved.clone(), 1u8)
             }
             dedup_roots.push(resolved.clone())
-            stack.push((resolved, vol, 0u64))
+            stack.push((resolved, vol, 0u64, 0u64))
         }
     } else {
         for r in roots {
@@ -767,23 +1013,23 @@ priv fn discover_worktrees(roots: [str], deadline_ns: u64) -> WtDiscovery needs 
                 seen_root_paths.insert(resolved.clone(), 1u8)
             }
             dedup_roots.push(resolved.clone())
-            stack.push((resolved, st.dev, 0u64))
+            stack.push((resolved, st.dev, 0u64, 0u64))
         }
     }
 
-    let found: Vec<str> = []
+    let items: Vec<DiscoveredWt> = []
     let denied_count: u64 = 0
     let denied_paths: Vec<str> = []
     let timed_out = false
 
     if std.os.target() is .Windows {
         let chunk_buf: Vec<u8> = Vec.filled<u8>(65536, 0u8)
-        while (try stack.pop()).ok() is .Some(item) {
+        while (try stack.pop()).ok() is .Some(frame) {
             if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
                 timed_out = true
                 break
             }
-            let (dir_path, _root_dev, depth) = item
+            let (dir_path, _root_dev, depth, owner_wt_p1) = frame
             let dir_vol: u64 = 0
             let open_err: i32 = 0
             let h = PlatformSys.win_dir_open(dir_path, mut dir_vol, mut open_err)
@@ -795,6 +1041,7 @@ priv fn discover_worktrees(roots: [str], deadline_ns: u64) -> WtDiscovery needs 
                 continue
             }
             let has_git = false
+            let dir_max_written: i64 = 0
             let subdirs: Vec<str> = []
             loop {
                 let written: u64 = 0
@@ -802,10 +1049,11 @@ priv fn discover_worktrees(roots: [str], deadline_ns: u64) -> WtDiscovery needs 
                 if st <= 0 || written == 0 { break }
                 let raw = chunk_buf.view_of()
                 let off: u64 = 0
-                while off + 48 <= written {
-                    let flags = std.bytes.load_u32_le(raw, off + 40)
-                    let name_len = std.bytes.load_u32_le(raw, off + 44).to_u64()
-                    let ns = off + 48
+                while off + 40 <= written {
+                    let written_s = std.bytes.load_u64_le(raw, off + 24).to_i64()
+                    let flags = std.bytes.load_u32_le(raw, off + 32)
+                    let name_len = std.bytes.load_u32_le(raw, off + 36).to_u64()
+                    let ns = off + 40
                     let ne = ns + name_len
                     if ne > written { break }
                     off = ne
@@ -815,27 +1063,49 @@ priv fn discover_worktrees(roots: [str], deadline_ns: u64) -> WtDiscovery needs 
                     let nm = std.text.from_utf8_lossy(raw[ns..ne])
                     if is_git_entry(nm, true) && ((flags & WIN_FLAG_DIR) != 0 || (flags & WIN_FLAG_FILE) != 0) {
                         has_git = true
-                    } else if (flags & WIN_FLAG_DIR) != 0 && depth < MAX_DEPTH {
-                        subdirs.push(move nm)
+                    } else if (flags & WIN_FLAG_DIR) != 0 {
+                        if written_s > dir_max_written { dir_max_written = written_s }
+                        if depth < MAX_DEPTH && !skip_wt_walk_build_dir(nm, true) {
+                            subdirs.push(move nm)
+                        }
+                    } else if (flags & WIN_FLAG_FILE) != 0 {
+                        if written_s > dir_max_written { dir_max_written = written_s }
                     }
                 }
             }
             PlatformSys.win_dir_close(h)
+
+            let child_owner = owner_wt_p1
             if has_git {
-                found.push(dir_path.clone())
+                if owner_wt_p1 == 0 || all_nested {
+                    items.push(DiscoveredWt {
+                        path: dir_path.clone(),
+                        last_file_activity_s: dir_max_written,
+                        nested_paths: [],
+                    })
+                    if owner_wt_p1 == 0 {
+                        child_owner = items.len()
+                    } else {
+                        items[owner_wt_p1 - 1].nested_paths.push(dir_path.clone())
+                    }
+                } else {
+                    items[owner_wt_p1 - 1].nested_paths.push(dir_path.clone())
+                }
+            }
+            if child_owner > 0 && dir_max_written > items[child_owner - 1].last_file_activity_s {
+                items[child_owner - 1].last_file_activity_s = dir_max_written
             }
             for sd in subdirs {
-                if eq_name(sd, "node_modules", true) { continue }
-                stack.push((join_child_path(dir_path, sd), dir_vol, depth + 1))
+                stack.push((join_child_path(dir_path, sd), dir_vol, depth + 1, child_owner))
             }
         }
     } else {
-        while (try stack.pop()).ok() is .Some(item) {
+        while (try stack.pop()).ok() is .Some(frame) {
             if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
                 timed_out = true
                 break
             }
-            let (dir_path, root_dev, depth) = item
+            let (dir_path, root_dev, depth, owner_wt_p1) = frame
             let entries_res = try std.sys.Fs.list(dir_path)
             let entries = match entries_res {
                 .Ok(v) => v,
@@ -862,98 +1132,102 @@ priv fn discover_worktrees(roots: [str], deadline_ns: u64) -> WtDiscovery needs 
             } else {
                 false
             }
-            if has_git {
-                found.push(dir_path.clone())
-            }
-            if depth >= MAX_DEPTH { continue }
+
+            let dir_max_written: i64 = 0
+            let child_dirs: Vec<str> = []
             for e in entries {
-                if !(e.kind is .Dir) { continue }
-                if is_git_entry(e.name, ci) || eq_name(e.name, "node_modules", ci) { continue }
+                if e.kind is .Symlink || is_git_entry(e.name, ci) { continue }
                 let child = join_child_path(dir_path, e.name)
-                let st_res = try std.sys.Fs.stat(child)
-                match st_res {
-                    .Ok(st) => {
-                        if st.kind is .Symlink { continue }
-                        if root_dev != 0 && st.dev != 0 && st.dev != root_dev { continue }
-                        stack.push((child, root_dev, depth + 1))
-                    },
-                    .Err(err) => {
-                        if err.kind is .Denied {
-                            denied_count += 1
-                            denied_paths.push(child)
+                if e.kind is .File {
+                    if owner_wt_p1 > 0 || has_git {
+                        if (try std.sys.Fs.stat(child)) is .Ok(st) && !(st.kind is .Symlink) {
+                            let ms = st.modified.ns / 1_000_000_000
+                            if ms > dir_max_written { dir_max_written = ms }
                         }
-                    },
+                    }
+                } else if e.kind is .Dir {
+                    if depth >= MAX_DEPTH || skip_wt_walk_build_dir(e.name, ci) { continue }
+                    let st_res = try std.sys.Fs.stat(child)
+                    match st_res {
+                        .Ok(st) => {
+                            if st.kind is .Symlink { continue }
+                            if root_dev != 0 && st.dev != 0 && st.dev != root_dev { continue }
+                            let ms = st.modified.ns / 1_000_000_000
+                            if ms > dir_max_written { dir_max_written = ms }
+                            child_dirs.push(child)
+                        },
+                        .Err(err) => {
+                            if err.kind is .Denied {
+                                denied_count += 1
+                                denied_paths.push(child)
+                            }
+                        },
+                    }
                 }
+            }
+
+            let child_owner = owner_wt_p1
+            if has_git {
+                if owner_wt_p1 == 0 || all_nested {
+                    items.push(DiscoveredWt {
+                        path: dir_path.clone(),
+                        last_file_activity_s: dir_max_written,
+                        nested_paths: [],
+                    })
+                    if owner_wt_p1 == 0 {
+                        child_owner = items.len()
+                    } else {
+                        items[owner_wt_p1 - 1].nested_paths.push(dir_path.clone())
+                    }
+                } else {
+                    items[owner_wt_p1 - 1].nested_paths.push(dir_path.clone())
+                }
+            }
+            if child_owner > 0 && dir_max_written > items[child_owner - 1].last_file_activity_s {
+                items[child_owner - 1].last_file_activity_s = dir_max_written
+            }
+            for cd in move child_dirs {
+                stack.push((move cd, root_dev, depth + 1, child_owner))
             }
         }
     }
 
-    found.sort()
+    items.sort_by { a, b => a.path.cmp(b.path) }
     denied_paths.sort()
-    WtDiscovery { roots: dedup_roots, paths: found, denied_count, denied_paths, timed_out }
+    WtDiscovery { roots: dedup_roots, items, denied_count, denied_paths, timed_out }
 }
 
-pub fn run_worktrees(opts: WorktreesOpts) -> WorktreeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, PlatformSys } fails { std.sys.IoError, CliError } {
+pub fn run_worktrees(opts: WorktreesOpts) -> WorktreeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, PlatformSys } fails { std.sys.IoError, CliError } {
     let start_ns = std.perf.now_ns()
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let deadline_ns: u64 = if opts.timeout_s > 0 { start_ns + opts.timeout_s * 1_000_000_000 } else { 0 }
-    let disc = discover_worktrees(opts.roots, deadline_ns)?
+    let disc = discover_worktrees(opts.roots, opts.all_nested, deadline_ns)?
 
     let git_exe_opt = resolve_git_executable()
     let clean_env = build_safe_git_env()
+    let remote_env = build_remote_git_env()
+    let cache_mu = std.sync.Mutex.new(std.SecureMap.new<str, CommonDirCacheEntry>()?)
 
     let timed_out_flag = std.sync.Atomic.new(if disc.timed_out { 1u64 } else { 0u64 })
-    let paths = disc.paths
-    let results = std.tasks.for_n_bounded(paths.len(), opts.threads) { idx =>
+    let items = disc.items
+    let results = std.tasks.for_n_bounded(items.len(), opts.threads) { idx =>
+        let item = items[idx]
         if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
             timed_out_flag.store(1u64, .Relaxed)
-            unknown_entry(paths[idx], "scan time budget reached", 0, [])
+            unknown_entry(item.path, "scan time budget reached", item.last_file_activity_s, [])
         } else {
             match git_exe_opt {
-                .Some(ref_git) => inspect_worktree_inner(paths[idx], ref_git, clean_env, now_s, false, 0),
-                .None => unknown_entry(paths[idx], "git executable not found on PATH", 0, []),
+                .Some(ref_git) => inspect_worktree_inner(
+                    item.path, item.last_file_activity_s, item.nested_paths,
+                    ref_git, clean_env, remote_env, opts.check_remote, now_s,
+                    false, "", 0, cache_mu,
+                ),
+                .None => unknown_entry(item.path, "git executable not found on PATH", item.last_file_activity_s, []),
             }
         }
     }
 
-    // Propagate nested discovered repositories/worktrees up to enclosing parent worktrees
-    let norm_paths: Vec<str> = Vec.with_capacity<str>(results.len())
-    for w in results {
-        norm_paths.push(normalize_cmp_path(w.path))
-    }
-    for i in 0..results.len() {
-        let p_norm = norm_paths[i]
-        let prefix = "${p_norm}/"
-        for j in 0..results.len() {
-            if i == j { continue }
-            let c_norm = norm_paths[j]
-            if c_norm.starts_with(prefix) {
-                let rel_v: view str = c_norm[prefix.len()..]
-                let rel = rel_v.to_owned()
-                let c_cls = results[j].classification.clone()
-                let c_reason = results[j].reason.clone()
-                if c_cls == "has unsaved work" {
-                    let msg = "nested repo '${rel}': ${c_reason}"
-                    if !results[i].nested_issues.contains(msg) {
-                        results[i].nested_issues.push(msg)
-                    }
-                    if results[i].classification != "has unsaved work" {
-                        results[i].classification = "has unsaved work"
-                        results[i].reason = "nested repo '${rel}' has unsaved work"
-                    }
-                } else if c_cls != "nothing-unsaved-found" {
-                    let msg = "nested repo '${rel}': ${c_reason}"
-                    if !results[i].nested_issues.contains(msg) {
-                        results[i].nested_issues.push(msg)
-                    }
-                    if results[i].classification == "nothing-unsaved-found" {
-                        results[i].classification = "unknown"
-                        results[i].reason = "nested repo '${rel}' is unknown (${c_reason})"
-                    }
-                }
-            }
-        }
-    }
+    let _ = std.sync.Mutex.into_inner(move cache_mu)
 
     let clean_cnt: u64 = 0
     let has_unsaved: u64 = 0

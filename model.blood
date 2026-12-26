@@ -15,7 +15,7 @@ pub struct ArtifactEntry {
     pub dirs: u64
     pub hardlinks_deduped: u64
     pub cloud_placeholders: u64
-    pub last_used_s: i64
+    pub last_written_s: i64
 }
 
 @derive(std.Json)
@@ -71,6 +71,8 @@ pub struct WorktreeEntry {
     pub has_upstream: bool
     pub classification: str
     pub reason: str
+    pub remote_status: str
+    pub nested_count: u64
     pub notes: Vec<str>
     pub ignored_non_build: Vec<str>
     pub nested_issues: Vec<str>
@@ -211,7 +213,7 @@ pub fn format_scan_text(r: ScanReport, top: u64) -> str {
         out.push_str(" of ")
         out.push_u64(r.artifact_count)
         out.push_str("):\n")
-        out.push_str("  STATUS\tALLOCATED\tLOGICAL\tSHARED_HL\tTYPE\tMARKER\tLAST_USE\tPATH\n")
+        out.push_str("  STATUS\tALLOCATED\tLOGICAL\tSHARED_HL\tTYPE\tMARKER\tLAST_WRITTEN\tPATH\n")
         for i in 0..shown {
             let a = r.artifacts[i]
             out.push_str("  ")
@@ -231,7 +233,7 @@ pub fn format_scan_text(r: ScanReport, top: u64) -> str {
             out.push_str("\t")
             out.push_str(a.marker)
             out.push_str("\t")
-            out.push_str(format_epoch_utc(a.last_used_s))
+            out.push_str(format_epoch_utc(a.last_written_s))
             out.push_str("\t")
             out.push_str(a.path)
             out.push_str("\n")
@@ -302,6 +304,11 @@ pub fn format_worktrees_text(r: WorktreeReport) -> str {
         out.push_str(w.path)
         out.push_str("\t")
         out.push_str(w.reason)
+        if !w.remote_status.is_empty() {
+            out.push_str(" [remote: ")
+            out.push_str(w.remote_status)
+            out.push_str("]")
+        }
         if !w.notes.is_empty() {
             out.push_str(" [notes: ")
             out.push_str(std.text.join(w.notes, "; "))

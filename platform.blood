@@ -5,6 +5,7 @@ pub const WIN_FLAG_REPARSE_LINK: u32 = 2u32
 pub const WIN_FLAG_REPARSE_MOUNT: u32 = 4u32
 pub const WIN_FLAG_CLOUD: u32 = 8u32
 pub const WIN_FLAG_FILE: u32 = 16u32
+pub const WIN_FLAG_NEED_COMPRESSED: u32 = 32u32
 
 pub const WIN_ERR_OK: i32 = 0
 pub const WIN_ERR_DENIED: i32 = 1
@@ -18,5 +19,6 @@ pub shareable extern service PlatformSys {
     fn win_exists(path: [u8]) -> i32 = "sweepwt_win_exists"
     fn win_dir_open(path: [u8], mut vol_out: u64, mut err_out: i32) -> u64 = "sweepwt_win_dir_open"
     fn win_dir_read_chunk(handle: u64, mut out: [u8], mut written_out: u64) -> i32 = "sweepwt_win_dir_read_chunk"
+    fn win_stat_child(handle: u64, name: [u8], need_compressed: u32, mut logical_io: u64, mut alloc_io: u64, mut nlink_out: u64) -> i32 = "sweepwt_win_stat_child"
     fn win_dir_close(handle: u64) = "sweepwt_win_dir_close"
 }

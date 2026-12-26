@@ -26,6 +26,8 @@ pub struct WorktreesOpts {
     pub json: bool = false
     pub threads: u64 = DEFAULT_THREADS
     pub timeout_s: u64 = 0
+    pub check_remote: bool = false
+    pub all_nested: bool = false
 }
 
 pub enum Command {
@@ -36,7 +38,7 @@ pub enum Command {
 }
 
 pub fn usage_text() -> str {
-    "sweepwt 0.1.0 - read-only disk and git worktree scanner\n\nUSAGE:\n  sweepwt scan [OPTIONS] <root>...\n  sweepwt worktrees [OPTIONS] <root>...\n\nSCAN OPTIONS:\n  --json              Output JSON report\n  --top N             Show top N artifacts (default 20 in text, 0=all in JSON)\n  --threads N, -j N   Worker threads 1..64 (default 4)\n  --timeout-s N       Soft time budget in seconds (0 = unlimited)\n  --no-low-prio       Disable low I/O priority\n\nWORKTREES OPTIONS:\n  --json              Output JSON report\n  --threads N, -j N   Max concurrent git processes 1..16 (default 4)\n  --timeout-s N       Soft time budget in seconds (0 = unlimited)\n\nGENERAL:\n  -h, --help          Show this help\n  -V, --version       Show version\n\nNOTE: Read-only tool. No delete, move, or clean operation exists.\n"
+    "sweepwt 0.1.0 - read-only disk and git worktree scanner\n\nUSAGE:\n  sweepwt scan [OPTIONS] <root>...\n  sweepwt worktrees [OPTIONS] <root>...\n\nSCAN OPTIONS:\n  --json              Output JSON report\n  --top N             Show top N artifacts (default 20 in text, 0=all in JSON)\n  --threads N, -j N   Worker threads 1..64 (default 4)\n  --timeout-s N       Soft time budget in seconds (0 = unlimited)\n  --no-low-prio       Disable low I/O priority\n\nWORKTREES OPTIONS:\n  --json              Output JSON report\n  --threads N, -j N   Max concurrent git processes 1..16 (default 4)\n  --timeout-s N       Soft time budget in seconds (0 = unlimited)\n  --check-remote      Check remote branch via git ls-remote (clean entries only)\n  --all-nested        List nested repos/submodules as separate top-level rows\n\nGENERAL:\n  -h, --help          Show this help\n  -V, --version       Show version\n\nNOTE: Read-only tool. No delete, move, or clean operation exists.\n"
 }
 
 priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { CliError } {
@@ -174,6 +176,16 @@ priv fn parse_worktrees_opts(args: [str], start: u64) -> Command fails { CliErro
         }
         if !positional_only && a == "--json" {
             opts.json = true
+            i += 1
+            continue
+        }
+        if !positional_only && a == "--check-remote" {
+            opts.check_remote = true
+            i += 1
+            continue
+        }
+        if !positional_only && a == "--all-nested" {
+            opts.all_nested = true
             i += 1
             continue
         }

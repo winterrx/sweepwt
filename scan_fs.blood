@@ -27,7 +27,7 @@ pub struct ArtifactSlot {
     pub dirs: u64
     pub hardlinks_deduped: u64
     pub cloud_placeholders: u64
-    pub last_used_s: i64
+    pub last_written_s: i64
 }
 
 pub struct ArtifactDelta {
@@ -36,7 +36,7 @@ pub struct ArtifactDelta {
     pub files: u64 = 0
     pub dirs: u64 = 0
     pub cloud_placeholders: u64 = 0
-    pub last_used_s: i64 = 0
+    pub last_written_s: i64 = 0
     pub contains_git: bool = false
     pub had_error: bool = false
     pub enqueued_dirs: u64 = 0
@@ -100,14 +100,14 @@ pub fn add_artifact_delta(
 ) {
     if id == 0 { return }
     let cur = deltas.lookup(id) ?? ArtifactDelta {}
-    let next_last = if d.last_used_s > cur.last_used_s { d.last_used_s } else { cur.last_used_s }
+    let next_last = if d.last_written_s > cur.last_written_s { d.last_written_s } else { cur.last_written_s }
     deltas.insert(id, ArtifactDelta {
         logical_bytes: cur.logical_bytes + d.logical_bytes,
         allocated_bytes: cur.allocated_bytes + d.allocated_bytes,
         files: cur.files + d.files,
         dirs: cur.dirs + d.dirs,
         cloud_placeholders: cur.cloud_placeholders + d.cloud_placeholders,
-        last_used_s: next_last,
+        last_written_s: next_last,
         contains_git: cur.contains_git || d.contains_git,
         had_error: cur.had_error || d.had_error,
         enqueued_dirs: cur.enqueued_dirs + d.enqueued_dirs,
@@ -120,7 +120,7 @@ pub struct ArtifactInit {
     pub kind: str
     pub marker: str
     pub git_root: str
-    pub init_last_used_s: i64
+    pub init_last_written_s: i64
 }
 
 pub fn register_artifact(
@@ -146,7 +146,7 @@ pub fn register_artifact(
             dirs: 0,
             hardlinks_deduped: 0,
             cloud_placeholders: 0,
-            last_used_s: info.init_last_used_s,
+            last_written_s: info.init_last_written_s,
         })
         list.len()
     }
@@ -173,8 +173,8 @@ pub fn merge_artifact_deltas(
                 if d.had_error {
                     list[idx].had_error = true
                 }
-                if d.last_used_s > list[idx].last_used_s {
-                    list[idx].last_used_s = d.last_used_s
+                if d.last_written_s > list[idx].last_written_s {
+                    list[idx].last_written_s = d.last_written_s
                 }
             }
         }
@@ -207,10 +207,17 @@ priv fn relative_git_path(git_root: str, target_path: str) -> Option<str> {
     }
 }
 
+priv struct RepoArtifactGroup {
+    pub repo_root: str
+    pub rels: Vec<str>
+    pub indices: Vec<u64>
+}
+
 priv fn check_git_tracked_exclusions(
     slots: [ArtifactSlot],
+    threads: u64,
     mut excluded: Vec<bool>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
     let by_repo = std.SecureMap.new<str, Vec<u64>>()?
     for i in 0..slots.len() {
         if excluded[i] { continue }
@@ -223,17 +230,8 @@ priv fn check_git_tracked_exclusions(
     if by_repo.is_empty() {
         return
     }
-    let git_exe_opt = resolve_git_executable()
-    let clean_env = build_safe_git_env()
-
+    let groups: Vec<RepoArtifactGroup> = []
     by_repo.for_each { repo_root, indices =>
-        let .Some(git_exe) = git_exe_opt else {
-            // Cannot prove git does not track files inside these folders
-            for idx in indices {
-                excluded[idx] = true
-            }
-            return
-        }
         let rels: Vec<str> = []
         let rel_indices: Vec<u64> = []
         for idx in indices {
@@ -242,22 +240,34 @@ priv fn check_git_tracked_exclusions(
                 rel_indices.push(idx)
             }
         }
-        if rels.is_empty() {
-            return
+        if !rels.is_empty() {
+            groups.push(RepoArtifactGroup { repo_root: repo_root.clone(), rels, indices: rel_indices })
+        }
+    }
+    if groups.is_empty() {
+        return
+    }
+    let git_exe_opt = resolve_git_executable()
+    let clean_env = build_safe_git_env()
+    let par = if threads > 0 && threads < 8 { threads } else { 4u64 }
+
+    let per_group_excl = std.tasks.for_n_bounded(groups.len(), par) { gi =>
+        let grp = groups[gi]
+        let hit_indices: Vec<u64> = []
+        let .Some(git_exe) = git_exe_opt else {
+            for idx in grp.indices { hit_indices.push(idx) }
+            return hit_indices
         }
         let args: Vec<str> = ["ls-files", "-z", "--"]
-        for r in rels {
+        for r in grp.rels {
             args.push(r.clone())
         }
-        let res = run_git_safe(git_exe, clean_env, repo_root, args)
+        let res = run_git_safe(git_exe, clean_env, grp.repo_root, args)
         match res {
             .Ok(out) => {
                 if !git_exit_zero(out.status) {
-                    // Repo unreadable or damaged: conservatively exclude artifacts inside it
-                    for idx in rel_indices {
-                        excluded[idx] = true
-                    }
-                    return
+                    for idx in grp.indices { hit_indices.push(idx) }
+                    return hit_indices
                 }
                 let raw = out.stdout
                 let n = raw.len()
@@ -270,10 +280,10 @@ priv fn check_git_tracked_exclusions(
                     if pos > start {
                         let f_v: view str = raw[start..pos]
                         let tracked = f_v.to_owned()
-                        for j in 0..rels.len() {
-                            let rel = rels[j]
+                        for j in 0..grp.rels.len() {
+                            let rel = grp.rels[j]
                             if tracked == rel || (tracked.starts_with(rel) && tracked.len() > rel.len() && tracked.byte(rel.len()) == '/') {
-                                excluded[rel_indices[j]] = true
+                                hit_indices.push(grp.indices[j])
                             }
                         }
                     }
@@ -281,10 +291,14 @@ priv fn check_git_tracked_exclusions(
                 }
             },
             .Err(_) => {
-                for idx in rel_indices {
-                    excluded[idx] = true
-                }
+                for idx in grp.indices { hit_indices.push(idx) }
             },
+        }
+        hit_indices
+    }
+    for hits in per_group_excl {
+        for idx in hits {
+            excluded[idx] = true
         }
     }
 }
@@ -299,7 +313,7 @@ pub fn finalize_scan_report(
     worker_totals: Vec<WorkerTotals>,
     mut slots: Vec<ArtifactSlot>,
     hardlinks: Vec<HardlinkRec>,
-) -> ScanReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+) -> ScanReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
     let agg = WorkerTotals {}
     for wt in worker_totals {
         agg.scanned_logical_bytes += wt.scanned_logical_bytes
@@ -326,7 +340,7 @@ pub fn finalize_scan_report(
             excluded[i] = true
         }
     }
-    check_git_tracked_exclusions(slots, mut excluded)?
+    check_git_tracked_exclusions(slots, threads, mut excluded)?
 
     let excluded_git_count: u64 = 0
     for ex in excluded {
@@ -363,8 +377,8 @@ pub fn finalize_scan_report(
             if rec.owner_count > 1 {
                 slots[idx].hardlinks_deduped += rec.owner_count - 1
             }
-            if rec.last_used_s > slots[idx].last_used_s {
-                slots[idx].last_used_s = rec.last_used_s
+            if rec.last_written_s > slots[idx].last_written_s {
+                slots[idx].last_written_s = rec.last_written_s
             }
         } else {
             // Hard link exists outside any single valid artifact -> NOT reclaimable alone.
@@ -376,8 +390,8 @@ pub fn finalize_scan_report(
                     slots[idx].shared_hardlink_files += 1
                     slots[idx].shared_hardlink_logical_bytes += rec.logical
                     slots[idx].shared_hardlink_allocated_bytes += rec.alloc
-                    if rec.last_used_s > slots[idx].last_used_s {
-                        slots[idx].last_used_s = rec.last_used_s
+                    if rec.last_written_s > slots[idx].last_written_s {
+                        slots[idx].last_written_s = rec.last_written_s
                     }
                 }
             }
@@ -428,7 +442,7 @@ pub fn finalize_scan_report(
             dirs: s.dirs,
             hardlinks_deduped: s.hardlinks_deduped,
             cloud_placeholders: s.cloud_placeholders,
-            last_used_s: s.last_used_s,
+            last_written_s: s.last_written_s,
         })
     }
 
@@ -675,10 +689,10 @@ pub fn run_scan_std_fs(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sy
                         let mtime_s = st.modified.ns / 1_000_000_000
                         if is_inner_venv_candidate(e.name, ci) {
                             if has_inner_pyvenv_fs(child_path) {
-                                child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: "python_venv", marker: "pyvenv.cfg", git_root: cur_git_root.clone(), init_last_used_s: mtime_s })
+                                child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: "python_venv", marker: "pyvenv.cfg", git_root: cur_git_root.clone(), init_last_written_s: mtime_s })
                             }
                         } else if match_sibling_artifact(e.name, sibling_names, has_py_file, ci) is .Some(hit) {
-                            child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: hit.kind, marker: hit.marker, git_root: cur_git_root.clone(), init_last_used_s: mtime_s })
+                            child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: hit.kind, marker: hit.marker, git_root: cur_git_root.clone(), init_last_written_s: mtime_s })
                         }
                     }
                     subdirs.push(DirJob {
@@ -733,7 +747,7 @@ pub fn run_scan_std_fs(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sy
                     files: dir_files,
                     dirs: 1,
                     cloud_placeholders: 0,
-                    last_used_s: dir_max_mtime_s,
+                    last_written_s: dir_max_mtime_s,
                     contains_git: dir_has_git,
                     had_error: dir_had_err,
                     enqueued_dirs: sub_in_same_art,

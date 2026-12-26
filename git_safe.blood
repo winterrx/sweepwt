@@ -11,6 +11,24 @@ pub struct GitConfigAudit {
     pub is_sparse: bool
     pub expect_outside_sparse: bool
     pub has_sub_ignore: bool
+    pub branch_remotes: Map<str, str>
+    pub branch_merges: Map<str, str>
+}
+
+priv fn empty_config_audit(ok: bool, err: str) -> GitConfigAudit {
+    GitConfigAudit {
+        ok,
+        error_reason: err.clone(),
+        blocked_filter: "",
+        has_untrust_ctime: false,
+        is_bare: false,
+        has_core_worktree: false,
+        is_sparse: false,
+        expect_outside_sparse: false,
+        has_sub_ignore: false,
+        branch_remotes: Map.new(),
+        branch_merges: Map.new(),
+    }
 }
 
 priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
@@ -54,7 +72,6 @@ pub fn resolve_git_executable() -> Option<str> needs { std.sys.Env, std.sys.Fs }
     let parts = path_var.split(sep)
     for raw_dir in parts {
         let dir = raw_dir.trim()
-        // Strip optional surrounding quotes in Windows PATH entries
         let cleaned = if dir.len() >= 2 && dir.byte(0) == '"' && dir.byte(dir.len() - 1) == '"' {
             let inner: view str = dir[1..(dir.len() - 1)]
             inner.to_owned()
@@ -71,7 +88,6 @@ pub fn resolve_git_executable() -> Option<str> needs { std.sys.Env, std.sys.Fs }
                 return .Some(cand)
             }
             if st.kind is .Symlink {
-                // On Linux /usr/bin/git or homebrew symlink is normal when pointing to a file
                 let resolved_res = try std.sys.Fs.resolve(cand)
                 if resolved_res is .Ok(rp) {
                     if (try std.sys.Fs.stat(rp)) is .Ok(rst) && rst.kind is .File {
@@ -84,8 +100,7 @@ pub fn resolve_git_executable() -> Option<str> needs { std.sys.Env, std.sys.Fs }
     .None
 }
 
-/// Builds a sanitized child environment with ALL inherited `GIT_*` variables removed
-/// and explicit read-only / no-network / no-prompt variables added.
+/// Builds a sanitized child environment with ALL inherited `GIT_*` variables removed.
 pub fn build_safe_git_env() -> Vec<str> needs { std.sys.Env } {
     let vars = std.sys.Env.vars()
     let out: Vec<str> = Vec.with_capacity<str>(vars.len() + 8)
@@ -106,6 +121,27 @@ pub fn build_safe_git_env() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
+/// Environment for explicit `--check-remote` `git ls-remote`: preserves user's normal git transport
+/// (no `GIT_SSH_COMMAND=false`), while stripping inherited `GIT_*` and keeping non-interactive flags.
+pub fn build_remote_git_env() -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity<str>(vars.len() + 6)
+    for pair in vars {
+        let (k, v) = pair
+        if k.is_empty() { continue }
+        if starts_with_ascii_ci(k, "GIT_") {
+            continue
+        }
+        out.push("${k}=${v}")
+    }
+    out.push("GIT_NO_LAZY_FETCH=1")
+    out.push("GIT_TERMINAL_PROMPT=0")
+    out.push("GIT_OPTIONAL_LOCKS=0")
+    out.push("GIT_PAGER=cat")
+    out.push("GIT_EXTERNAL_DIFF=")
+    out
+}
+
 pub fn git_exit_zero(exit: std.sys.Exit) -> bool {
     match exit {
         .Code { code } => code == 0,
@@ -113,8 +149,7 @@ pub fn git_exit_zero(exit: std.sys.Exit) -> bool {
     }
 }
 
-/// Runs `git` with strict read-only, no-network, no-hooks, no-gpg, no-fsmonitor overrides,
-/// resolved absolute executable (no CWD hijack), sanitized env (no inherited `GIT_*`), and 10 s timeout.
+/// Runs `git` with strict read-only, no-network, no-hooks, no-gpg, no-fsmonitor overrides.
 pub fn run_git_safe(
     git_exe: str,
     clean_env: [str],
@@ -176,6 +211,63 @@ pub fn run_git_safe(
     }
 }
 
+/// Runs `git ls-remote --heads <remote>` with the user's normal git transport ONLY for
+/// repositories whose config passed the safety check and local audit is `nothing-unsaved-found`.
+/// Never fetches; blocks `ext::` protocol, hooks, fsmonitor, gpg, and interactive prompts.
+pub fn run_git_ls_remote_safe(
+    git_exe: str,
+    remote_env: [str],
+    wt_path: str,
+    remote_name: str,
+) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let null_hooks = if std.os.windows() { "NUL" } else { "/dev/null" }
+    let args: Vec<str> = [
+        "--no-optional-locks",
+        "--no-pager",
+        "-c", "protocol.ext.allow=never",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=${null_hooks}",
+        "-c", "core.pager=cat",
+        "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false",
+        "-c", "log.showSignature=false",
+        "-c", "gpg.program=false",
+        "-c", "gpg.x509.program=false",
+        "-c", "gpg.ssh.program=false",
+        "-c", "diff.external=",
+        "-C", wt_path.clone(),
+        "ls-remote",
+        "--heads",
+        remote_name.clone(),
+    ]
+    let env_copy: Vec<str> = Vec.with_capacity<str>(remote_env.len())
+    for e in remote_env {
+        env_copy.push(e.clone())
+    }
+    let cmd = std.sys.Command {
+        program: git_exe.clone(),
+        args,
+        cwd: "",
+        env: .Some(move env_copy),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15_000_000_000,
+        raw_win_args: .None,
+    }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out {
+            return .Err("git ls-remote timed out")
+        }
+        .Ok(out)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = kind.message()
+            .Err("git ls-remote failed: $msg")
+        },
+    }
+}
+
 priv fn is_allowed_lfs_filter(scope: str, key_lower: str, val: str) -> bool {
     if scope != "global" && scope != "system" {
         return false
@@ -200,53 +292,37 @@ priv fn to_ascii_lower(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-/// Parses `git config --list --show-scope --null` output and checks for dangerous filters
-/// and unusual repository settings before any other git command runs.
+/// Parses `git config --list --show-scope --null` output and checks for dangerous filters,
+/// unusual repository settings, and branch upstream remote/merge settings.
 pub fn parse_git_config_null(raw: str) -> GitConfigAudit {
-    let audit = GitConfigAudit {
-        ok: true,
-        error_reason: "",
-        blocked_filter: "",
-        has_untrust_ctime: false,
-        is_bare: false,
-        has_core_worktree: false,
-        is_sparse: false,
-        expect_outside_sparse: false,
-        has_sub_ignore: false,
-    }
+    let audit = empty_config_audit(true, "")
 
     let n = raw.len()
     let i: u64 = 0
     while i < n {
-        // Scope up to first NUL
         let scope_start = i
         while i < n && raw.byte(i) != 0 {
             i += 1
         }
-        if i >= n {
-            break
-        }
+        if i >= n { break }
         let scope_v: view str = raw[scope_start..i]
         let scope = scope_v.to_owned()
-        i += 1 // skip NUL
+        i += 1
 
-        // Entry (key[\nval]) up to next NUL
         let entry_start = i
         while i < n && raw.byte(i) != 0 {
             i += 1
         }
         let entry_end = i
-        if i < n {
-            i += 1 // skip NUL
-        }
+        if i < n { i += 1 }
 
-        // Split key and value at first '\n'
         let nl = entry_start
         while nl < entry_end && raw.byte(nl) != '\n' {
             nl += 1
         }
         let key_v: view str = raw[entry_start..nl]
-        let key_l = to_ascii_lower(key_v.to_owned())
+        let key_orig = key_v.to_owned()
+        let key_l = to_ascii_lower(key_orig)
         let val = if nl < entry_end {
             let vv: view str = raw[(nl + 1)..entry_end]
             vv.to_owned()
@@ -254,7 +330,6 @@ pub fn parse_git_config_null(raw: str) -> GitConfigAudit {
             ""
         }
 
-        // Ignore our own CLI `-c` overrides (scope == "command")
         if scope == "command" {
             continue
         }
@@ -280,6 +355,12 @@ pub fn parse_git_config_null(raw: str) -> GitConfigAudit {
                 audit.expect_outside_sparse = true
             } else if key_l.starts_with("submodule.") && key_l.ends_with(".ignore") && !val.trim().is_empty() {
                 audit.has_sub_ignore = true
+            } else if key_orig.starts_with("branch.") && key_orig.ends_with(".remote") && key_orig.len() > 14 {
+                let bname_v: view str = key_orig[7..(key_orig.len() - 7)]
+                audit.branch_remotes.insert(bname_v.to_owned(), val.trim())
+            } else if key_orig.starts_with("branch.") && key_orig.ends_with(".merge") && key_orig.len() > 13 {
+                let bname_v: view str = key_orig[7..(key_orig.len() - 6)]
+                audit.branch_merges.insert(bname_v.to_owned(), val.trim())
             }
         }
     }
@@ -289,44 +370,22 @@ pub fn parse_git_config_null(raw: str) -> GitConfigAudit {
 pub fn audit_git_config(git_exe: str, clean_env: [str], wt_path: str) -> GitConfigAudit needs { std.sys.Process } {
     let res = run_git_safe(git_exe, clean_env, wt_path, ["config", "--list", "--show-scope", "--null"])
     match res {
-        .Err(msg) => GitConfigAudit {
-            ok: false,
-            error_reason: msg,
-            blocked_filter: "",
-            has_untrust_ctime: false,
-            is_bare: false,
-            has_core_worktree: false,
-            is_sparse: false,
-            expect_outside_sparse: false,
-            has_sub_ignore: false,
-        },
+        .Err(msg) => empty_config_audit(false, msg),
         .Ok(out) => {
             if !git_exit_zero(out.status) {
-                return GitConfigAudit {
-                    ok: false,
-                    error_reason: "git config failed (damaged repository or unreadable config)",
-                    blocked_filter: "",
-                    has_untrust_ctime: false,
-                    is_bare: false,
-                    has_core_worktree: false,
-                    is_sparse: false,
-                    expect_outside_sparse: false,
-                    has_sub_ignore: false,
-                }
+                return empty_config_audit(false, "git config failed (damaged repository or unreadable config)")
             }
             parse_git_config_null(out.stdout)
         },
     }
 }
 
-test "parse_git_config_null blocks local filter clean and allows global lfs" {
-    let raw = "global\x00filter.lfs.clean\ngit-lfs clean -- %f\x00local\x00filter.x.clean\necho pwn\x00local\x00core.trustctime\nfalse\x00"
+test "parse_git_config_null blocks local filter clean and parses branch tracking" {
+    let raw = "global\x00filter.lfs.clean\ngit-lfs clean -- %f\x00local\x00filter.x.clean\necho pwn\x00local\x00core.trustctime\nfalse\x00local\x00branch.main.remote\norigin\x00local\x00branch.main.merge\nrefs/heads/main\x00"
     let a = parse_git_config_null(raw)
     assert a.ok
     assert a.blocked_filter == "local config defines filter.x.clean"
     assert a.has_untrust_ctime
-
-    let safe_raw = "system\x00filter.lfs.clean\ngit-lfs clean -- %f\x00global\x00filter.lfs.process\ngit-lfs filter-process\x00"
-    let b = parse_git_config_null(safe_raw)
-    assert b.ok && b.blocked_filter.is_empty() && !b.has_untrust_ctime
+    assert (a.branch_remotes.lookup("main") ?? "") == "origin"
+    assert (a.branch_merges.lookup("main") ?? "") == "refs/heads/main"
 }

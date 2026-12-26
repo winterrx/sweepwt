@@ -56,6 +56,11 @@ uint64_t sweepwt_win_dir_open(const uint8_t *p, size_t n, uint64_t *vol_out, int
 int32_t sweepwt_win_dir_read_chunk(uint64_t handle, uint8_t *out, size_t cap, uint64_t *written_out) {
     (void)handle; (void)out; (void)cap; if (written_out) *written_out = 0; return -1;
 }
+int32_t sweepwt_win_stat_child(uint64_t handle, const uint8_t *name, size_t name_len, uint32_t need_comp, uint64_t *log_io, uint64_t *alloc_io, uint64_t *nlink_out) {
+    (void)handle; (void)name; (void)name_len; (void)need_comp; (void)log_io; (void)alloc_io;
+    if (nlink_out) *nlink_out = 1;
+    return -1;
+}
 void sweepwt_win_dir_close(uint64_t handle) {
     (void)handle;
 }
