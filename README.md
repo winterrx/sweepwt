@@ -6,17 +6,23 @@ Version 1 has **no delete, move, or clean operation** (not even behind a flag). 
 
 ## What it does
 
-- **`sweepwt scan <root>...`**: Parallel directory walker that finds marker-proven reclaimable build and cache directories (`node_modules` with `package.json`/lockfile, `target` with `Cargo.toml`, `.next`, `dist`, `build`, `.turbo`, `.venv`/`venv` with inner `pyvenv.cfg`, `.blood` with `package.blood`/`workspace.blood`, `.nuxt`/`.svelte-kit`/`.astro`/`.vite`/`.parcel-cache`, `__pycache__`/`.pytest_cache`/`.mypy_cache`/`.ruff_cache`, `.gradle`, `.zig-cache`/`zig-out`). Reports logical bytes, allocated bytes on disk, last-use timestamp, totals by type, and top entries (`--top N`, `--json`).
-- **`sweepwt worktrees <root>...`**: Finds git worktrees and inspects each via the `git` CLI (`--no-optional-locks -c core.fsmonitor=false -c gc.auto=0`) in a bounded worker pool. Reports branch, last commit time, uncommitted/untracked/unpushed counts, and a conservative class: `safe-looking`, `has unsaved work`, or `unknown` (never `safe-looking` when git data is unclear).
+- **`sweepwt scan <root>...`**: Parallel directory walker that finds marker-proven reclaimable build and cache folders (`node_modules`, `target`, `.next`, `dist`, `build`, `.turbo`, `.venv`/`venv` with `pyvenv.cfg`, `.blood`, `.nuxt`/`.svelte-kit`/`.astro`/`.vite`/`.parcel-cache`, `__pycache__`/`.pytest_cache`/`.mypy_cache`/`.ruff_cache`, `.gradle`, `.zig-cache`/`zig-out`).
+  - Excludes build folders that contain a git repository (`.git`) or any git-tracked file (`git ls-files`).
+  - Separates exclusive reclaimable bytes from shared hard-linked bytes (when a hard link exists outside the artifact, its size is never called reclaimable and is reported separately).
+  - Deduplicates identical input roots and produces deterministic artifact totals across parallel runs.
+  - Exits with code **`3`** on partial results (timeout, access-denied directories, directory read errors, or depth limit) and marks each partial artifact row (`partial: true` / `PARTIAL`).
+- **`sweepwt worktrees <root>...`**: Discovers git repositories and worktrees (including nested repos inside ignored folders such as `.claude/worktrees`, without following symlinks, NTFS junctions, or mount points) and audits each via the `git` CLI in a bounded worker pool.
+  - Classifies each entry as **`nothing-unsaved-found`**, **`has unsaved work`**, or **`unknown`**.
+  - Blocks repository code execution and network access: resolves `git` from absolute `PATH` directories only (no Windows CWD `git.exe` hijack), strips all inherited `GIT_*` env vars, sets `GIT_NO_LAZY_FETCH=1`, `GIT_TERMINAL_PROMPT=0`, `protocol.allow=never`, disables `fsmonitor`, `hooksPath`, `gpg.program`, `log.showSignature`, pagers, and external diff, and reads `git config --list --show-scope --null` first (blocking any local/worktree/non-LFS `filter.*.clean` or `filter.*.process` before running `status`).
+  - Checks repository top-level match, stashes, all local branches/tags/reflog vs `--remotes`, non-remote upstreams, ignored non-build files (`.env`, `.sqlite`, `info/exclude`), `assume-unchanged`, `skip-worktree`, sparse checkout files outside patterns, submodules (ignoring `submodule.*.ignore=all`), nested repos/worktrees, merge/rebase/cherry-pick/bisect/locked state, active linked worktrees on main repos, and last file activity (noting edits within 24 hours).
 
 ## Safety guarantees
 
-- Never follows symbolic links, Windows NTFS junctions, or filesystem mount points.
-- Deduplicates hard links once globally across the scan using a keyed `std.SecureMap` (critical for pnpm stores).
-- Handles long Windows paths (> 260 chars via extended-length `\\?\` / `\\?\UNC\` paths).
-- Never opens regular file contents during `scan` and never hydrates OneDrive / cloud placeholder files (`FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN`, `RECALL_ON_DATA_ACCESS` -> counted as cloud placeholders with `allocated_bytes = 0`).
-- Counts and reports vanished files and access-denied directories (never silently hidden).
-- Uses low I/O priority by default (`THREAD_MODE_BACKGROUND_BEGIN` on Windows, `IOPRIO_CLASS_IDLE`/`BE` on Linux) and defaults to 4 threads.
+- Never follows symbolic links, Windows NTFS junctions, or filesystem mount points in either `scan` or `worktrees`.
+- Never opens regular file data during `scan` and never hydrates OneDrive / cloud placeholders (`FILE_ATTRIBUTE_OFFLINE`, `RECALL_ON_OPEN`, `RECALL_ON_DATA_ACCESS` -> counted as cloud placeholders with `allocated_bytes = 0`).
+- On Windows, handles long paths (> 260 chars), trailing dots/spaces and reserved names (`x.`, `y `, `nul`), NTFS LZNT1 (`compact /c`), WOF (`compact /c /exe:*`), sparse files, and stale hard-link sizes via relative `NtOpenFile(FILE_READ_ATTRIBUTES)` + `FileStandardInformation` + `GetCompressedFileSizeW`.
+- Directory read errors are counted and reported as partial (exit 3), never silently treated as EOF.
+- Low I/O priority by default (`THREAD_MODE_BACKGROUND_BEGIN` on Windows, `IOPRIO_CLASS_IDLE`/`BE` on Linux) and default 4 threads.
 
 ## How to build
 
@@ -33,26 +39,21 @@ blood build -o sweepwt.exe    # Windows x86-64
 ## Usage
 
 ```sh
-# Scan one or more roots (human-readable table, top 20 artifacts, 4 threads)
 sweepwt scan /path/to/worktrees
-
-# JSON output, 2 threads, 60-second soft time limit, top 50 artifacts
 sweepwt scan --json --threads 2 --timeout-s 60 --top 50 D:/worktrees
-
-# Scan git worktrees with max 4 concurrent git processes
 sweepwt worktrees --threads 4 /path/to/worktrees
 sweepwt worktrees --json /path/to/worktrees
 ```
 
-### Flags
+### Exit codes
 
-- `scan`: `--json`, `--top N` (default 20 text / 0=all JSON), `--threads N` / `-j N` (`1..64`, default 4), `--timeout-s N` (0 = unlimited), `--no-low-prio`.
-- `worktrees`: `--json`, `--threads N` / `-j N` (`1..16`, default 4), `--timeout-s N` (0 = unlimited).
+- `0`: Complete scan/audit with no partial errors.
+- `1`: Fatal I/O error.
+- `2`: Invalid CLI arguments or unreadable/missing root.
+- `3`: Partial result (`timed_out`, access-denied directories, directory read errors, or max depth hit).
 
 ## Limits
 
 - Maximum 64 roots per invocation; maximum directory recursion depth 256.
-- `worktrees` relies on `git` on `PATH` with a 10-second per-command timeout.
-- `scan` measures regular file sizes and allocations (excluding directory inode metadata blocks, unlike GNU `du`).
-- Per-artifact hard-link attribution goes to whichever path visits a shared inode first; global scanned totals are invariant.
-- Uses a small read-only C FFI layer (`native/platform_win.c` for `NtQueryDirectoryFile` / `GetCompressedFileSizeW` / `SetThreadPriority`; `native/platform_linux.c` for `SYS_ioprio_set`) because Blood's `std.sys.Stat` does not expose allocated disk blocks, Windows reparse/cloud attributes, or I/O priority.
+- Offline no-network policy: `worktrees` never contacts remotes (`protocol.allow=never`), so a remote branch deleted after the last `git fetch -p` without local pruning cannot be detected offline (hence the conservative class name `nothing-unsaved-found`).
+- Uses small read-only C FFI files (`native/platform_win.c`, `native/platform_linux.c`) for Windows `NtQueryDirectoryFile` / `NtOpenFile` / `GetCompressedFileSizeW` / `SetThreadPriority` and Linux `SYS_ioprio_set`.

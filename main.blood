@@ -4,7 +4,7 @@ priv fn write_err(msg: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("sweepwt: $msg")
 }
 
-priv fn dispatch_scan(opts: ScanOpts) -> ScanReport needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.os.Libc, PlatformSys } fails { std.sys.IoError, CliError } {
+priv fn dispatch_scan(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.os.Libc, PlatformSys } fails { std.sys.IoError, CliError } {
     if std.os.target() is .Linux {
         return run_scan_linux(opts)?
     }
@@ -48,13 +48,14 @@ pub fn main() -> u8 {
                 let top = opts.top
                 try {
                     let report = dispatch_scan(opts)?
+                    let exit_code: u8 = if report.partial { 3 } else { 0 }
                     if want_json {
                         std.sys.Stdio.write_out(std.json.encode(report))?
                         std.sys.Stdio.write_out("\n")?
                     } else {
                         std.sys.Stdio.write_out(format_scan_text(report, top))?
                     }
-                    0
+                    exit_code
                 } catch {
                     CliError { message } => {
                         write_err(message)
@@ -71,13 +72,14 @@ pub fn main() -> u8 {
                 let want_json = opts.json
                 try {
                     let report = run_worktrees(opts)?
+                    let exit_code: u8 = if report.partial { 3 } else { 0 }
                     if want_json {
                         std.sys.Stdio.write_out(std.json.encode(report))?
                         std.sys.Stdio.write_out("\n")?
                     } else {
                         std.sys.Stdio.write_out(format_worktrees_text(report))?
                     }
-                    0
+                    exit_code
                 } catch {
                     CliError { message } => {
                         write_err(message)

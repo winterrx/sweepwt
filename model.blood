@@ -5,8 +5,12 @@ pub struct ArtifactEntry {
     pub path: str
     pub kind: str
     pub marker: str
+    pub partial: bool
     pub logical_bytes: u64
     pub allocated_bytes: u64
+    pub shared_hardlink_logical_bytes: u64
+    pub shared_hardlink_allocated_bytes: u64
+    pub shared_hardlink_files: u64
     pub files: u64
     pub dirs: u64
     pub hardlinks_deduped: u64
@@ -20,6 +24,7 @@ pub struct TypeSummary {
     pub count: u64
     pub logical_bytes: u64
     pub allocated_bytes: u64
+    pub shared_hardlink_allocated_bytes: u64
 }
 
 @derive(std.Json)
@@ -29,18 +34,23 @@ pub struct ScanReport {
     pub threads: u64
     pub elapsed_ms: u64
     pub timed_out: bool
+    pub partial: bool
     pub scanned_logical_bytes: u64
     pub scanned_allocated_bytes: u64
     pub scanned_files: u64
     pub scanned_dirs: u64
     pub reclaimable_logical_bytes: u64
     pub reclaimable_allocated_bytes: u64
+    pub shared_hardlink_logical_bytes: u64
+    pub shared_hardlink_allocated_bytes: u64
     pub artifact_count: u64
+    pub excluded_git_artifacts: u64
     pub hardlinks_deduped: u64
     pub skipped_links: u64
     pub skipped_mounts: u64
     pub cloud_placeholders: u64
     pub vanished: u64
+    pub read_errors: u64
     pub access_denied_count: u64
     pub access_denied_paths: Vec<str>
     pub by_type: Vec<TypeSummary>
@@ -53,12 +63,17 @@ pub struct WorktreeEntry {
     pub branch: str
     pub head_oid: str
     pub last_commit_s: i64
+    pub last_file_activity_s: i64
+    pub is_linked: bool
     pub uncommitted: u64
     pub untracked: u64
     pub unpushed: i64
     pub has_upstream: bool
     pub classification: str
     pub reason: str
+    pub notes: Vec<str>
+    pub ignored_non_build: Vec<str>
+    pub nested_issues: Vec<str>
 }
 
 @derive(std.Json)
@@ -67,8 +82,9 @@ pub struct WorktreeReport {
     pub threads: u64
     pub elapsed_ms: u64
     pub timed_out: bool
+    pub partial: bool
     pub total_worktrees: u64
-    pub safe_looking: u64
+    pub nothing_unsaved_found: u64
     pub has_unsaved_work: u64
     pub unknown: u64
     pub access_denied_count: u64
@@ -102,7 +118,6 @@ pub fn format_epoch_utc(epoch_s: i64) -> str {
     if epoch_s <= 0 {
         return "-"
     }
-    // Saturate safely into i64 nanoseconds (valid through year 2262)
     if epoch_s > 9_000_000_000 {
         return "-"
     }
@@ -120,11 +135,14 @@ pub fn format_scan_text(r: ScanReport, top: u64) -> str {
     out.push_u64(r.elapsed_ms)
     out.push_str(" ms")
     if r.timed_out {
-        out.push_str(", TIMED OUT - partial")
+        out.push_str(", TIMED OUT")
+    }
+    if r.partial {
+        out.push_str(", PARTIAL (exit 3)")
     }
     out.push_str(")\n")
 
-    out.push_str("Scanned total: ")
+    out.push_str("Scanned total:   ")
     out.push_str(format_bytes(r.scanned_allocated_bytes))
     out.push_str(" alloc / ")
     out.push_str(format_bytes(r.scanned_logical_bytes))
@@ -134,7 +152,7 @@ pub fn format_scan_text(r: ScanReport, top: u64) -> str {
     out.push_u64(r.scanned_dirs)
     out.push_str(" dirs)\n")
 
-    out.push_str("Reclaimable:   ")
+    out.push_str("Reclaimable:     ")
     out.push_str(format_bytes(r.reclaimable_allocated_bytes))
     out.push_str(" alloc / ")
     out.push_str(format_bytes(r.reclaimable_logical_bytes))
@@ -142,7 +160,15 @@ pub fn format_scan_text(r: ScanReport, top: u64) -> str {
     out.push_u64(r.artifact_count)
     out.push_str(" artifact folders\n")
 
-    out.push_str("Skipped/notes: hardlinks_deduped=")
+    if r.shared_hardlink_allocated_bytes > 0 || r.shared_hardlink_logical_bytes > 0 {
+        out.push_str("Shared hardlink: ")
+        out.push_str(format_bytes(r.shared_hardlink_allocated_bytes))
+        out.push_str(" alloc / ")
+        out.push_str(format_bytes(r.shared_hardlink_logical_bytes))
+        out.push_str(" logical (linked outside artifact, not reclaimable alone)\n")
+    }
+
+    out.push_str("Skipped/notes:   hardlinks_deduped=")
     out.push_u64(r.hardlinks_deduped)
     out.push_str(" links=")
     out.push_u64(r.skipped_links)
@@ -152,13 +178,17 @@ pub fn format_scan_text(r: ScanReport, top: u64) -> str {
     out.push_u64(r.cloud_placeholders)
     out.push_str(" vanished=")
     out.push_u64(r.vanished)
+    out.push_str(" read_errors=")
+    out.push_u64(r.read_errors)
     out.push_str(" denied=")
     out.push_u64(r.access_denied_count)
+    out.push_str(" excluded_git=")
+    out.push_u64(r.excluded_git_artifacts)
     out.push_str("\n")
 
     if !r.by_type.is_empty() {
         out.push_str("\nBy type:\n")
-        out.push_str("  TYPE              COUNT    ALLOCATED      LOGICAL\n")
+        out.push_str("  TYPE\tCOUNT\tRECLAIM_ALLOC\tRECLAIM_LOGICAL\tSHARED_HL_ALLOC\n")
         for t in r.by_type {
             out.push_str("  ")
             out.push_str(t.kind)
@@ -168,6 +198,8 @@ pub fn format_scan_text(r: ScanReport, top: u64) -> str {
             out.push_str(format_bytes(t.allocated_bytes))
             out.push_str("\t")
             out.push_str(format_bytes(t.logical_bytes))
+            out.push_str("\t")
+            out.push_str(format_bytes(t.shared_hardlink_allocated_bytes))
             out.push_str("\n")
         }
     }
@@ -179,13 +211,21 @@ pub fn format_scan_text(r: ScanReport, top: u64) -> str {
         out.push_str(" of ")
         out.push_u64(r.artifact_count)
         out.push_str("):\n")
-        out.push_str("  ALLOCATED\tLOGICAL\tTYPE\tMARKER\tLAST_USE\tPATH\n")
+        out.push_str("  STATUS\tALLOCATED\tLOGICAL\tSHARED_HL\tTYPE\tMARKER\tLAST_USE\tPATH\n")
         for i in 0..shown {
             let a = r.artifacts[i]
             out.push_str("  ")
+            if a.partial {
+                out.push_str("PARTIAL")
+            } else {
+                out.push_str("OK")
+            }
+            out.push_str("\t")
             out.push_str(format_bytes(a.allocated_bytes))
             out.push_str("\t")
             out.push_str(format_bytes(a.logical_bytes))
+            out.push_str("\t")
+            out.push_str(format_bytes(a.shared_hardlink_allocated_bytes))
             out.push_str("\t")
             out.push_str(a.kind)
             out.push_str("\t")
@@ -220,14 +260,17 @@ pub fn format_worktrees_text(r: WorktreeReport) -> str {
     out.push_u64(r.elapsed_ms)
     out.push_str(" ms")
     if r.timed_out {
-        out.push_str(", TIMED OUT - partial")
+        out.push_str(", TIMED OUT")
+    }
+    if r.partial {
+        out.push_str(", PARTIAL (exit 3)")
     }
     out.push_str(")\n")
 
     out.push_str("Total: ")
     out.push_u64(r.total_worktrees)
-    out.push_str(" | safe-looking=")
-    out.push_u64(r.safe_looking)
+    out.push_str(" | nothing-unsaved-found=")
+    out.push_u64(r.nothing_unsaved_found)
     out.push_str(" | has unsaved work=")
     out.push_u64(r.has_unsaved_work)
     out.push_str(" | unknown=")
@@ -236,13 +279,15 @@ pub fn format_worktrees_text(r: WorktreeReport) -> str {
     out.push_u64(r.access_denied_count)
     out.push_str("\n\n")
 
-    out.push_str("CLASS\tBRANCH\tLAST_COMMIT\tDIRTY\tUNTRACKED\tUNPUSHED\tPATH\tREASON\n")
+    out.push_str("CLASS\tBRANCH\tLAST_COMMIT\tLAST_ACTIVITY\tDIRTY\tUNTRACKED\tUNPUSHED\tPATH\tREASON\n")
     for w in r.worktrees {
         out.push_str(w.classification)
         out.push_str("\t")
         out.push_str(w.branch)
         out.push_str("\t")
         out.push_str(format_epoch_utc(w.last_commit_s))
+        out.push_str("\t")
+        out.push_str(format_epoch_utc(w.last_file_activity_s))
         out.push_str("\t")
         out.push_u64(w.uncommitted)
         out.push_str("\t")
@@ -257,6 +302,11 @@ pub fn format_worktrees_text(r: WorktreeReport) -> str {
         out.push_str(w.path)
         out.push_str("\t")
         out.push_str(w.reason)
+        if !w.notes.is_empty() {
+            out.push_str(" [notes: ")
+            out.push_str(std.text.join(w.notes, "; "))
+            out.push_str("]")
+        }
         out.push_str("\n")
     }
 
@@ -288,18 +338,23 @@ test "json encode scan report produces valid json" {
         threads: 4,
         elapsed_ms: 12,
         timed_out: false,
+        partial: false,
         scanned_logical_bytes: 100,
         scanned_allocated_bytes: 4096,
         scanned_files: 1,
         scanned_dirs: 1,
         reclaimable_logical_bytes: 0,
         reclaimable_allocated_bytes: 0,
+        shared_hardlink_logical_bytes: 0,
+        shared_hardlink_allocated_bytes: 0,
         artifact_count: 0,
+        excluded_git_artifacts: 0,
         hardlinks_deduped: 0,
         skipped_links: 0,
         skipped_mounts: 0,
         cloud_placeholders: 0,
         vanished: 0,
+        read_errors: 0,
         access_denied_count: 0,
         access_denied_paths: [],
         by_type: [],

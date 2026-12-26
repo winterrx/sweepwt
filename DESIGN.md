@@ -6,7 +6,7 @@
 
 Its purpose is to answer two operational questions without modifying any file on disk:
 1. **`sweepwt scan <root>...`**: Which build/cache directories (`node_modules`, `target`, `.next`, `dist`, `build`, `.turbo`, `.venv`, `.blood`, and related caches) exist under `<root>...`, proven by an accompanying project marker file, and how much logical and allocated disk space can they reclaim?
-2. **`sweepwt worktrees <root>...`**: Which git worktrees exist under `<root>...`, what is their branch, last commit time, uncommitted/untracked file count, and unpushed commit count, and which ones are `safe-looking`, `has unsaved work`, or `unknown`?
+2. **`sweepwt worktrees <root>...`**: Which git worktrees exist under `<root>...`, what is their branch, last commit time, last file activity, uncommitted/untracked/ignored-non-build files, unpushed commits, submodules/nested repos, and which ones are `nothing-unsaved-found`, `has unsaved work`, or `unknown`?
 
 ## 2. Hard Non-Goals (Version 1)
 
@@ -81,18 +81,21 @@ A directory is reported as a reclaimable artifact **only** when a marker proves 
 
 ## 6. Worktree Classification Rules
 
-For each directory containing a `.git` file or directory:
-1. Run `git --no-optional-locks -c core.fsmonitor=false -c gc.auto=0 -C <dir> status --porcelain=v2 --branch --untracked-files=normal` (10 s timeout).
-2. Run `git --no-optional-locks -c core.fsmonitor=false -c gc.auto=0 -C <dir> log -1 --format=%ct` (10 s timeout).
-3. If upstream is absent on a named branch (not detached, not initial) and working tree is clean, run `git --no-optional-locks -c core.fsmonitor=false -c gc.auto=0 -C <dir> rev-list --count HEAD --not --remotes` (10 s timeout) to detect local-only unpushed commits.
+For each directory containing a `.git` file or directory (including nested repos and ignored folders, never following symlinks/junctions/mount points):
+1. Resolve `git` from absolute `PATH` directories only (no CWD search), strip all inherited `GIT_*` env vars, and enforce `GIT_NO_LAZY_FETCH=1`, `GIT_TERMINAL_PROMPT=0`, `protocol.allow=never`, `core.fsmonitor=false`, `core.hooksPath=NUL|/dev/null`, `log.showSignature=false`, `gpg.program=false`, `core.pager=cat`, `diff.external=`.
+2. Run `git config --list --show-scope --null` first; block any local/worktree/non-LFS `filter.*.clean` or `filter.*.process` (`unknown`, without running `status`).
+3. Verify `git rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir` matches the inspected directory; reject `core.trustctime=false`, bare repos, or top-level mismatches (`unknown`).
+4. Check in-progress state (`MERGE_HEAD`, `rebase-merge`/`rebase-apply`/`REBASE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`/`BISECT_START`, `sequencer`, `locked`, and active linked worktrees on main repos).
+5. Run `git status --porcelain=v2 --branch --untracked-files=all --ignored=matching --ignore-submodules=none -c core.trustctime=true`, filtering ignored paths against proven build folders.
+6. Run `git ls-files -v` for `assume-unchanged`, `skip-worktree`, and sparse checkout files outside patterns.
+7. Verify `@{u}` resolves to `refs/remotes/...` (local branch upstream does not count as pushed); check `rev-list --count --branches --tags --reflog --not --remotes` on main repos (`HEAD --not --remotes` on linked worktrees) and `refs/stash` (note on linked worktrees, unsaved on main repos).
+8. Inspect submodules via `git ls-files --stage` (mode `160000`, ignoring `submodule.*.ignore=all`) and propagate nested repo/worktree issues upward.
+9. Record `last_file_activity_s` and add a note when files changed within the last 24 hours.
 
 Classification (strict conservative precedence):
-- **`unknown`**: `git status` failed, timed out, exited non-zero, or produced unparseable header output.
-- **`has unsaved work`**: `uncommitted_count > 0`, OR `untracked_count > 0`, OR `unpushed_count > 0`.
-- **`unknown`**: detached HEAD (`(detached)`), unborn branch (`(initial)`), missing/unresolvable upstream tracking branch (when `unpushed` is not proven > 0), or `last_commit_time` could not be determined.
-- **`safe-looking`**: ONLY when `git status` succeeded, branch is named with a resolved upstream, `ahead == 0`, `uncommitted == 0`, `untracked == 0`, and `last_commit_time` is valid.
-
-When git data is unclear, the class is **always** `unknown`, **never** `safe-looking`.
+- **`unknown`**: any git error, timeout, blocked filter, top-level mismatch, unusual config (`core.trustctime=false`, `sparse.expectFilesOutsideOfPatterns`), detached HEAD (non-submodule), unborn branch, local-only or pruned upstream, or unknown submodule/nested repo.
+- **`has unsaved work`**: uncommitted/untracked files, unpushed commits (including other local branches/tags/reflog on main repos), stash (main repo), ignored non-build files, `assume-unchanged`/`skip-worktree`/sparse-outside files, merge/rebase/bisect/cherry-pick/locked state, main repo owning linked worktrees, or unsaved submodule/nested repo.
+- **`nothing-unsaved-found`**: ONLY when every check above succeeds with a positive clean result. (Offline no-network policy cannot detect a remote branch deleted after the last `git fetch -p`.)
 
 ## 7. How Correctness Is Decided
 

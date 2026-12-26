@@ -19,30 +19,6 @@ priv struct PendingSubdir {
     pub mtime_s: i64
 }
 
-priv fn add_linux_delta(
-    mut deltas: Map<u64, ArtifactDelta>,
-    id: u64,
-    logical: u64,
-    allocated: u64,
-    files: u64,
-    dirs: u64,
-    hl_deduped: u64,
-    last_used_s: i64,
-) {
-    if id == 0 { return }
-    let cur = deltas.lookup(id) ?? ArtifactDelta {}
-    let next_last = if last_used_s > cur.last_used_s { last_used_s } else { cur.last_used_s }
-    deltas.insert(id, ArtifactDelta {
-        logical_bytes: cur.logical_bytes + logical,
-        allocated_bytes: cur.allocated_bytes + allocated,
-        files: cur.files + files,
-        dirs: cur.dirs + dirs,
-        hardlinks_deduped: cur.hardlinks_deduped + hl_deduped,
-        cloud_placeholders: cur.cloud_placeholders,
-        last_used_s: next_last,
-    })
-}
-
 priv fn has_inner_pyvenv_linux(dir_path: str) -> bool needs { std.os.Libc } {
     let dir_res = try std.os.DirFd.open_dir_nofollow(dir_path)
     match dir_res {
@@ -56,9 +32,7 @@ priv fn has_inner_pyvenv_linux(dir_path: str) -> bool needs { std.os.Libc } {
 }
 
 /// High-speed native Linux scanner using `DirFd` + `getdents64` (`DirCursor`) + `statx`.
-/// Zero per-file path string allocations, exact `stx.blocks * 512` allocated bytes,
-/// strict `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`/`AT_NO_AUTOMOUNT` and mount-boundary checks.
-pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, PlatformSys } fails { std.sys.IoError, CliError } {
+pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, PlatformSys } fails { std.sys.IoError, CliError } {
     let start_ns = std.perf.now_ns()
     let deadline_ns: u64 = if opts.timeout_s > 0 { start_ns + opts.timeout_s * 1_000_000_000 } else { 0 }
 
@@ -69,7 +43,10 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
     let statx_flags: i32 = std.os.AT_SYMLINK_NOFOLLOW | LINUX_AT_NO_AUTOMOUNT | std.os.AT_STATX_DONT_SYNC
     let statx_mask: u32 = std.os.STATX_LITE_MTIME | LINUX_STATX_ATIME
 
+    let seen_roots = std.SecureMap.new<FileKey, u8>()?
+    let dedup_roots: Vec<str> = []
     let init_jobs: Vec<DirJob> = []
+
     for r in opts.roots {
         let open_res = try std.os.DirFd.open_dir(r)
         let root_dir = match open_res {
@@ -90,17 +67,25 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
         if st_res.is_err() {
             fail CliError { message: "cannot stat root '$r'" }
         }
+        let rk = FileKey { dev: stx.dev(), ino_lo: stx.ino, ino_hi: 0 }
+        if stx.ino != 0 {
+            if seen_roots.contains(rk) { continue }
+            seen_roots.insert(rk, 1u8)
+        }
+        let resolved = (try std.sys.Fs.resolve(r)).ok() ?? r.clone()
+        let gr = find_enclosing_git_root(resolved)
+        dedup_roots.push(resolved.clone())
         init_jobs.push(DirJob {
-            path: r.clone(),
+            path: resolved,
             root_dev: stx.dev(),
             artifact_id: 0,
             depth: 0,
             in_git: false,
+            git_root: gr,
         })
     }
 
-    let inodes = InodeTable.new()?
-    defer InodeTable.close(move inodes)
+    let hardlinks = HardlinkTable.new()?
     let work_ch = std.sync.Channel.unbounded<DirJob>()
     defer std.sync.Channel.release(move work_ch)
     let pending = std.sync.Atomic.new(init_jobs.len())
@@ -142,16 +127,21 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
             let dir = match dir_res {
                 .Ok(d) => d,
                 .Err(e) => {
+                    let was_err = false
                     if e.code == std.os.EACCES || e.code == std.os.EPERM {
                         totals.access_denied_count += 1
                         totals.access_denied_paths.push(job.path.clone())
+                        was_err = true
                     } else if e.code == std.os.ELOOP {
                         totals.skipped_links += 1
                     } else if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR {
                         totals.vanished += 1
                     } else {
-                        totals.access_denied_count += 1
-                        totals.access_denied_paths.push(job.path.clone())
+                        totals.read_errors += 1
+                        was_err = true
+                    }
+                    if job.artifact_id > 0 {
+                        add_artifact_delta(mut local_deltas, job.artifact_id, ArtifactDelta { had_error: was_err, completed_dirs: 1 })
                     }
                     if pending.fetch_sub(1, .AcqRel) == 1 {
                         std.sync.Channel.close(work_ch)
@@ -161,19 +151,16 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
             }
 
             totals.scanned_dirs += 1
-            if job.artifact_id > 0 {
-                add_linux_delta(mut local_deltas, job.artifact_id, 0, 0, 0, 1, 0, 0)
-            }
-
             let check_markers = job.artifact_id == 0 && !job.in_git
             let sibling_names: Vec<str> = []
             let has_py_file = false
+            let dir_has_git = false
+            let dir_had_err = false
             let pending_dirs: Vec<PendingSubdir> = []
 
             let dir_logical: u64 = 0
             let dir_alloc: u64 = 0
             let dir_files: u64 = 0
-            let dir_hl: u64 = 0
             let dir_max_last_s: i64 = 0
 
             let cur = std.os.DirCursor.new()
@@ -185,11 +172,14 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                         if !has_more { break }
                     },
                     .Err(e) => {
+                        dir_had_err = true
                         if e.code == std.os.EACCES || e.code == std.os.EPERM {
                             totals.access_denied_count += 1
                             totals.access_denied_paths.push(job.path.clone())
-                        } else {
+                        } else if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR {
                             totals.vanished += 1
+                        } else {
+                            totals.read_errors += 1
                         }
                         break
                     },
@@ -199,11 +189,23 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                     let next_res = try cur.next_in_chunk(dent_buf)
                     let dent_opt = match next_res {
                         .Ok(o) => o,
-                        .Err(_) => { break },
+                        .Err(_) => {
+                            totals.read_errors += 1
+                            dir_had_err = true
+                            break
+                        },
                     }
                     let .Some(dent) = dent_opt else { break }
 
                     let name_end = dent.name_off + dent.name_len
+                    // Fast 4-byte check for ".git" without allocating a string per regular file!
+                    if dent.name_len == 4 {
+                        let raw_n = dent_buf.view_range(dent.name_off, name_end)
+                        if raw_n[0] == '.' && raw_n[1] == 'g' && raw_n[2] == 'i' && raw_n[3] == 't' {
+                            dir_has_git = true
+                        }
+                    }
+
                     if check_markers {
                         let nm = std.text.from_utf8_lossy(dent_buf.view_range(dent.name_off, name_end))
                         if nm.ends_with(".py") {
@@ -224,8 +226,12 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                             .Err(e) => {
                                 if e.code == std.os.EACCES || e.code == std.os.EPERM {
                                     totals.access_denied_count += 1
-                                } else {
+                                    dir_had_err = true
+                                } else if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR {
                                     totals.vanished += 1
+                                } else {
+                                    totals.read_errors += 1
+                                    dir_had_err = true
                                 }
                                 continue
                             },
@@ -244,7 +250,8 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                                 continue
                             }
                             if job.depth >= MAX_DEPTH {
-                                totals.skipped_links += 1
+                                totals.depth_skipped += 1
+                                dir_had_err = true
                                 continue
                             }
                             let nm = std.text.from_utf8_lossy(dent_buf.view_range(dent.name_off, name_end))
@@ -256,17 +263,13 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                             if last_s > dir_max_last_s {
                                 dir_max_last_s = last_s
                             }
-                            let is_dup = if stx.nlink > 1 && stx.ino != 0 {
-                                !inodes.claim(FileKey { dev: stx.dev(), ino_lo: stx.ino, ino_hi: 0 })
-                            } else {
-                                false
-                            }
-                            if is_dup {
-                                dir_hl += 1
+                            let alloc_b = stx.blocks * 512
+                            if stx.nlink > 1 && stx.ino != 0 {
+                                hardlinks.record(FileKey { dev: stx.dev(), ino_lo: stx.ino, ino_hi: 0 }, stx.nlink.to_u64(), stx.size, alloc_b, job.artifact_id, last_s)
                             } else {
                                 dir_files += 1
                                 dir_logical += stx.size
-                                dir_alloc += stx.blocks * 512
+                                dir_alloc += alloc_b
                             }
                         }
                     }
@@ -275,13 +278,11 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
 
             std.os.DirFd.close_quiet(move dir)
 
+            let cur_git_root = if dir_has_git && job.artifact_id == 0 { job.path.clone() } else { job.git_root.clone() }
+
             totals.scanned_files += dir_files
             totals.scanned_logical_bytes += dir_logical
             totals.scanned_allocated_bytes += dir_alloc
-            totals.hardlinks_deduped += dir_hl
-            if job.artifact_id > 0 {
-                add_linux_delta(mut local_deltas, job.artifact_id, dir_logical, dir_alloc, dir_files, 0, dir_hl, dir_max_last_s)
-            }
 
             let subdirs: Vec<DirJob> = []
             for pd in pending_dirs {
@@ -291,10 +292,10 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                 if check_markers && !child_in_git && is_candidate_artifact_dir(pd.name, false) {
                     if is_inner_venv_candidate(pd.name, false) {
                         if has_inner_pyvenv_linux(child_path) {
-                            child_art_id = register_artifact(artifacts_mu, child_path, "python_venv", "pyvenv.cfg", pd.mtime_s)
+                            child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: "python_venv", marker: "pyvenv.cfg", git_root: cur_git_root.clone(), init_last_used_s: pd.mtime_s })
                         }
                     } else if match_sibling_artifact(pd.name, sibling_names, has_py_file, false) is .Some(hit) {
-                        child_art_id = register_artifact(artifacts_mu, child_path, hit.kind, hit.marker, pd.mtime_s)
+                        child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: hit.kind, marker: hit.marker, git_root: cur_git_root.clone(), init_last_used_s: pd.mtime_s })
                     }
                 }
                 subdirs.push(DirJob {
@@ -303,6 +304,23 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
                     artifact_id: child_art_id,
                     depth: job.depth + 1,
                     in_git: child_in_git,
+                    git_root: cur_git_root.clone(),
+                })
+            }
+
+            let sub_in_same_art: u64 = if job.artifact_id > 0 { subdirs.len() } else { 0 }
+            if job.artifact_id > 0 {
+                add_artifact_delta(mut local_deltas, job.artifact_id, ArtifactDelta {
+                    logical_bytes: dir_logical,
+                    allocated_bytes: dir_alloc,
+                    files: dir_files,
+                    dirs: 1,
+                    cloud_placeholders: 0,
+                    last_used_s: dir_max_last_s,
+                    contains_git: dir_has_git,
+                    had_error: dir_had_err,
+                    enqueued_dirs: sub_in_same_art,
+                    completed_dirs: 1,
                 })
             }
 
@@ -330,8 +348,9 @@ pub fn run_scan_linux(opts: ScanOpts) -> ScanReport needs { std.os.Libc, std.sys
     }
 
     let slots = std.sync.Mutex.into_inner(move artifacts_mu)
+    let hl_recs = HardlinkTable.into_records(move hardlinks)
     let timed_out = timed_out_flag.load(.Relaxed) != 0
     let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000
     let cap_top = if opts.json { opts.top } else { 0 }
-    finalize_scan_report(opts.roots, "linux-statx", opts.threads, elapsed_ms, timed_out, cap_top, worker_results, slots)?
+    finalize_scan_report(dedup_roots, "linux-statx", opts.threads, elapsed_ms, timed_out, cap_top, worker_results, mut slots, hl_recs)?
 }

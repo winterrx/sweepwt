@@ -1,13 +1,16 @@
 /* Strictly read-only Windows platform scanner helpers for sweepwt.
  *
- * Uses NtQueryDirectoryFile(FileIdFullDirectoryInformation) so regular files are
- * NEVER opened during `scan`. Handles:
- *   - extended-length paths (> 260 chars via \\?\ / \\?\UNC\)
- *   - NTFS junctions, symlinks, and volume mount points (never followed)
- *   - OneDrive / cloud placeholders (never hydrated or opened; allocated=0)
- *   - sparse and compressed files (exact allocated bytes via GetCompressedFileSizeW)
- *   - hardlink identity via (VolumeSerialNumber, FileId)
- *   - low thread I/O priority via THREAD_MODE_BACKGROUND_BEGIN
+ * Uses NtQueryDirectoryFile(FileIdFullDirectoryInformation) + relative NtOpenFile
+ * (FILE_READ_ATTRIBUTES only) + NtQueryInformationFile(FileStandardInformation):
+ *   - NEVER opens file data or hydrates OneDrive/cloud placeholders
+ *   - Handles extended-length paths (> 260 chars) AND trailing dot/space/reserved names
+ *     (e.g. `x.`, `y `, `nul`) without Win32 GetFullPathNameW mangling
+ *   - Never follows NTFS junctions, symlinks, or volume mount points
+ *   - Counts WOF (`compact /c /exe:*`, IO_REPARSE_TAG_WOF) and LZNT1 (`compact /c`)
+ *     and sparse files with exact compressed/allocated bytes via GetCompressedFileSizeW
+ *   - Refreshes stale hard-link sizes and exact NumberOfLinks via FileStandardInformation
+ *   - Propagates directory read errors explicitly (never treats errors as normal EOF)
+ *   - Low thread I/O priority via THREAD_MODE_BACKGROUND_BEGIN
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -28,6 +31,12 @@
 #ifndef IO_REPARSE_TAG_SYMLINK
 #define IO_REPARSE_TAG_SYMLINK 0xA000000CU
 #endif
+#ifndef IO_REPARSE_TAG_WOF
+#define IO_REPARSE_TAG_WOF 0x80000017U
+#endif
+#ifndef IO_REPARSE_TAG_DEDUP
+#define IO_REPARSE_TAG_DEDUP 0x80000013U
+#endif
 
 #define SWEEPWT_CLOUD_MASK (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
 
@@ -45,14 +54,39 @@
 #define SWEEPWT_ERR_REPARSE   3
 #define SWEEPWT_ERR_OTHER     4
 
-/* Minimal NT structures for NtQueryDirectoryFile */
+/* Minimal NT definitions */
 typedef LONG NTSTATUS;
 #define STATUS_SUCCESS              ((NTSTATUS)0x00000000L)
+#define STATUS_BUFFER_OVERFLOW      ((NTSTATUS)0x80000005L)
 #define STATUS_NO_MORE_FILES        ((NTSTATUS)0x80000006L)
 #define STATUS_INVALID_INFO_CLASS   ((NTSTATUS)0xC0000003L)
 #define STATUS_INVALID_PARAMETER    ((NTSTATUS)0xC000000DL)
-#define STATUS_NOT_SUPPORTED        ((NTSTATUS)0xC00000BBL)
 #define STATUS_NO_SUCH_FILE         ((NTSTATUS)0xC000000FL)
+#define STATUS_NOT_SUPPORTED        ((NTSTATUS)0xC00000BBL)
+
+#define SW_OBJ_CASE_INSENSITIVE      0x00000040UL
+#define SW_FILE_OPEN_FOR_BACKUP      0x00004000UL
+#define SW_FILE_OPEN_REPARSE_POINT   0x00200000UL
+#define SW_FILE_SYNCHRONOUS_IO_NONALERT 0x00000020UL
+#define SW_FileStandardInformation   5U
+#define SW_FileFullDirectoryInformation   2U
+#define SW_FileIdFullDirectoryInformation 38U
+#define SW_RAW_BUF_SIZE              65536U
+
+typedef struct _SW_UNICODE_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+} SW_UNICODE_STRING;
+
+typedef struct _SW_OBJECT_ATTRIBUTES {
+    ULONG Length;
+    HANDLE RootDirectory;
+    SW_UNICODE_STRING *ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+} SW_OBJECT_ATTRIBUTES;
 
 typedef struct _SW_IO_STATUS_BLOCK {
     union {
@@ -61,6 +95,14 @@ typedef struct _SW_IO_STATUS_BLOCK {
     };
     ULONG_PTR Information;
 } SW_IO_STATUS_BLOCK;
+
+typedef struct _SW_FILE_STANDARD_INFO {
+    LARGE_INTEGER AllocationSize;
+    LARGE_INTEGER EndOfFile;
+    ULONG NumberOfLinks;
+    BOOLEAN DeletePending;
+    BOOLEAN Directory;
+} SW_FILE_STANDARD_INFO;
 
 typedef struct _SW_FILE_ID_FULL_DIR_INFO {
     ULONG NextEntryOffset;
@@ -107,26 +149,50 @@ typedef NTSTATUS (NTAPI *PFN_NtQueryDirectoryFile)(
     BOOLEAN RestartScan
 );
 
-#define SW_FileFullDirectoryInformation   2U
-#define SW_FileIdFullDirectoryInformation 38U
-#define SW_RAW_BUF_SIZE                   65536U
+typedef NTSTATUS (NTAPI *PFN_NtOpenFile)(
+    PHANDLE FileHandle,
+    ACCESS_MASK DesiredAccess,
+    SW_OBJECT_ATTRIBUTES *ObjectAttributes,
+    SW_IO_STATUS_BLOCK *IoStatusBlock,
+    ULONG ShareAccess,
+    ULONG OpenOptions
+);
 
-static PFN_NtQueryDirectoryFile get_nt_query_dir_file(void) {
-    static volatile PFN_NtQueryDirectoryFile cached = NULL;
-    PFN_NtQueryDirectoryFile fn = cached;
-    if (fn != NULL) {
-        return fn;
+typedef NTSTATUS (NTAPI *PFN_NtQueryInformationFile)(
+    HANDLE FileHandle,
+    SW_IO_STATUS_BLOCK *IoStatusBlock,
+    PVOID FileInformation,
+    ULONG Length,
+    ULONG FileInformationClass
+);
+
+typedef NTSTATUS (NTAPI *PFN_NtClose)(HANDLE Handle);
+
+typedef struct {
+    PFN_NtQueryDirectoryFile qdf;
+    PFN_NtOpenFile open_file;
+    PFN_NtQueryInformationFile qif;
+    PFN_NtClose nt_close;
+    int initialized;
+} NtApi;
+
+static NtApi g_nt = { NULL, NULL, NULL, NULL, 0 };
+
+static const NtApi *get_nt_api(void) {
+    if (!g_nt.initialized) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll != NULL) {
+            g_nt.qdf = (PFN_NtQueryDirectoryFile)(void *)GetProcAddress(ntdll, "NtQueryDirectoryFile");
+            g_nt.open_file = (PFN_NtOpenFile)(void *)GetProcAddress(ntdll, "NtOpenFile");
+            g_nt.qif = (PFN_NtQueryInformationFile)(void *)GetProcAddress(ntdll, "NtQueryInformationFile");
+            g_nt.nt_close = (PFN_NtClose)(void *)GetProcAddress(ntdll, "NtClose");
+        }
+        g_nt.initialized = 1;
     }
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (ntdll != NULL) {
-        fn = (PFN_NtQueryDirectoryFile)(void *)GetProcAddress(ntdll, "NtQueryDirectoryFile");
-        cached = fn;
-    }
-    return fn;
+    return &g_nt;
 }
 
 static int64_t filetime_to_unix_s(LARGE_INTEGER ft) {
-    /* Windows epoch 1601-01-01 to Unix epoch 1970-01-01 in 100ns ticks. */
     const int64_t EPOCH_DIFF = 116444736000000000LL;
     if (ft.QuadPart <= EPOCH_DIFF) {
         return 0;
@@ -138,8 +204,19 @@ static int is_cloud_reparse_tag(ULONG tag) {
     return ((tag & 0xFFFF0FFFU) == 0x9000001AU);
 }
 
-/* Converts UTF-8 path to a heap-allocated extended-length UTF-16 path (\\?\...). */
-static wchar_t *utf8_to_long_wide(const uint8_t *utf8, size_t len, size_t *out_wchars) {
+static int is_drive_abs_wide(const wchar_t *p, size_t n) {
+    if (n < 3) return 0;
+    wchar_t c0 = p[0];
+    int is_alpha = ((c0 >= L'A' && c0 <= L'Z') || (c0 >= L'a' && c0 <= L'z'));
+    return is_alpha && p[1] == L':' && p[2] == L'\\';
+}
+
+/* Converts UTF-8 path to an extended-length UTF-16 path (\\?\...).
+ * When `verbatim_abs` is non-zero and the path is already drive-absolute or UNC,
+ * prepends \\?\ DIRECTLY without calling GetFullPathNameW so trailing dots,
+ * trailing spaces, and reserved names (`x.`, `y `, `nul`) are preserved verbatim.
+ */
+static wchar_t *utf8_to_long_wide(const uint8_t *utf8, size_t len, int verbatim_abs, size_t *out_wchars) {
     if (utf8 == NULL || len == 0 || len > 32768) {
         return NULL;
     }
@@ -154,17 +231,41 @@ static wchar_t *utf8_to_long_wide(const uint8_t *utf8, size_t len, size_t *out_w
     MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)len, raw, wlen);
     raw[wlen] = L'\0';
 
-    /* Normalize forward slashes to backslashes. */
     for (int i = 0; i < wlen; i++) {
         if (raw[i] == L'/') {
             raw[i] = L'\\';
         }
     }
 
-    /* Already has verbatim prefix \\?\ */
+    /* Already verbatim \\?\ */
     if (wlen >= 4 && raw[0] == L'\\' && raw[1] == L'\\' && raw[2] == L'?' && raw[3] == L'\\') {
         if (out_wchars) *out_wchars = (size_t)wlen;
         return raw;
+    }
+
+    if (verbatim_abs) {
+        if (is_drive_abs_wide(raw, (size_t)wlen)) {
+            size_t final_len = 4 + (size_t)wlen;
+            wchar_t *prefixed = (wchar_t *)malloc((final_len + 1) * sizeof(wchar_t));
+            if (!prefixed) { free(raw); return NULL; }
+            memcpy(prefixed, L"\\\\?\\", 4 * sizeof(wchar_t));
+            memcpy(prefixed + 4, raw, (size_t)wlen * sizeof(wchar_t));
+            prefixed[final_len] = L'\0';
+            free(raw);
+            if (out_wchars) *out_wchars = final_len;
+            return prefixed;
+        }
+        if (wlen >= 2 && raw[0] == L'\\' && raw[1] == L'\\') {
+            size_t final_len = 8 + (size_t)(wlen - 2);
+            wchar_t *prefixed = (wchar_t *)malloc((final_len + 1) * sizeof(wchar_t));
+            if (!prefixed) { free(raw); return NULL; }
+            memcpy(prefixed, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t));
+            memcpy(prefixed + 8, raw + 2, (size_t)(wlen - 2) * sizeof(wchar_t));
+            prefixed[final_len] = L'\0';
+            free(raw);
+            if (out_wchars) *out_wchars = final_len;
+            return prefixed;
+        }
     }
 
     DWORD full_need = GetFullPathNameW(raw, 0, NULL, NULL);
@@ -184,27 +285,19 @@ static wchar_t *utf8_to_long_wide(const uint8_t *utf8, size_t len, size_t *out_w
         return NULL;
     }
 
-    /* Prepend \\?\ or \\?\UNC\ */
     wchar_t *prefixed = NULL;
     size_t final_len = 0;
     if (full_len >= 2 && full[0] == L'\\' && full[1] == L'\\') {
-        /* UNC path \\server\share -> \\?\UNC\server\share */
         final_len = 8 + (size_t)(full_len - 2);
         prefixed = (wchar_t *)malloc((final_len + 1) * sizeof(wchar_t));
-        if (!prefixed) {
-            free(full);
-            return NULL;
-        }
+        if (!prefixed) { free(full); return NULL; }
         memcpy(prefixed, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t));
         memcpy(prefixed + 8, full + 2, (size_t)(full_len - 2) * sizeof(wchar_t));
         prefixed[final_len] = L'\0';
     } else {
         final_len = 4 + (size_t)full_len;
         prefixed = (wchar_t *)malloc((final_len + 1) * sizeof(wchar_t));
-        if (!prefixed) {
-            free(full);
-            return NULL;
-        }
+        if (!prefixed) { free(full); return NULL; }
         memcpy(prefixed, L"\\\\?\\", 4 * sizeof(wchar_t));
         memcpy(prefixed + 4, full, (size_t)full_len * sizeof(wchar_t));
         prefixed[final_len] = L'\0';
@@ -240,11 +333,25 @@ int32_t sweepwt_clear_low_io_prio(void) {
     return -1;
 }
 
-/* Returns 0 if root exists and is a directory, 1 if denied, 2 if missing, 3 if not a dir. */
-int32_t sweepwt_win_stat_root(const uint8_t *path_utf8, size_t len, uint64_t *vol_out) {
+/* Resolves root path to a canonical display path (without \\?\ prefix unless needed),
+ * validates it is a directory, and outputs its (VolumeSerialNumber, FileId) for root dedup.
+ * Returns: 0=ok, 1=denied, 2=not found, 3=not a dir.
+ */
+int32_t sweepwt_win_resolve_root(
+    const uint8_t *path_utf8,
+    size_t len,
+    uint8_t *out_utf8,
+    size_t out_cap,
+    uint64_t *written_out,
+    uint64_t *vol_out,
+    uint64_t *fid_out
+) {
+    if (written_out) *written_out = 0;
     if (vol_out) *vol_out = 0;
+    if (fid_out) *fid_out = 0;
+
     size_t wlen = 0;
-    wchar_t *wpath = utf8_to_long_wide(path_utf8, len, &wlen);
+    wchar_t *wpath = utf8_to_long_wide(path_utf8, len, 0, &wlen);
     if (!wpath) {
         return 2;
     }
@@ -252,8 +359,7 @@ int32_t sweepwt_win_stat_root(const uint8_t *path_utf8, size_t len, uint64_t *vo
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         DWORD err = GetLastError();
         free(wpath);
-        if (err == ERROR_ACCESS_DENIED) return 1;
-        return 2;
+        return (err == ERROR_ACCESS_DENIED) ? 1 : 2;
     }
     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
         free(wpath);
@@ -268,23 +374,58 @@ int32_t sweepwt_win_stat_root(const uint8_t *path_utf8, size_t len, uint64_t *vo
         FILE_FLAG_BACKUP_SEMANTICS,
         NULL
     );
-    free(wpath);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
-        if (err == ERROR_ACCESS_DENIED) return 1;
-        return 2;
+        free(wpath);
+        return (err == ERROR_ACCESS_DENIED) ? 1 : 2;
     }
     BY_HANDLE_FILE_INFORMATION bhfi;
-    if (GetFileInformationByHandle(h, &bhfi) && vol_out) {
-        *vol_out = (uint64_t)bhfi.dwVolumeSerialNumber;
+    if (GetFileInformationByHandle(h, &bhfi)) {
+        if (vol_out) *vol_out = (uint64_t)bhfi.dwVolumeSerialNumber;
+        if (fid_out) *fid_out = ((uint64_t)bhfi.nFileIndexHigh << 32) | (uint64_t)bhfi.nFileIndexLow;
     }
+
+    /* Try to get canonical final path (follows root junction/subst/8.3 once for dedup). */
+    wchar_t final_buf[1024];
+    DWORD flen = GetFinalPathNameByHandleW(h, final_buf, 1024, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    const wchar_t *disp_w = wpath;
+    size_t disp_wlen = wlen;
+    if (flen > 0 && flen < 1024) {
+        disp_w = final_buf;
+        disp_wlen = (size_t)flen;
+    }
+    /* Strip leading \\?\ if drive-letter path, or \\?\UNC\ -> \\ for clean display path */
+    wchar_t unc_tmp[1024];
+    if (disp_wlen >= 8 && memcmp(disp_w, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t)) == 0 && (disp_wlen - 6) < 1024) {
+        unc_tmp[0] = L'\\';
+        unc_tmp[1] = L'\\';
+        memcpy(unc_tmp + 2, disp_w + 8, (disp_wlen - 8) * sizeof(wchar_t));
+        disp_w = unc_tmp;
+        disp_wlen = disp_wlen - 6;
+    } else if (disp_wlen >= 7 && memcmp(disp_w, L"\\\\?\\", 4 * sizeof(wchar_t)) == 0 && is_drive_abs_wide(disp_w + 4, disp_wlen - 4)) {
+        disp_w += 4;
+        disp_wlen -= 4;
+    }
+    /* Strip trailing backslash unless drive root like C:\ */
+    while (disp_wlen > 3 && disp_w[disp_wlen - 1] == L'\\') {
+        disp_wlen--;
+    }
+
+    if (out_utf8 && out_cap > 0) {
+        int u8 = WideCharToMultiByte(CP_UTF8, 0, disp_w, (int)disp_wlen, (char *)out_utf8, (int)out_cap, NULL, NULL);
+        if (u8 > 0 && written_out) {
+            *written_out = (uint64_t)u8;
+        }
+    }
+
     CloseHandle(h);
+    free(wpath);
     return 0;
 }
 
 int32_t sweepwt_win_exists(const uint8_t *path_utf8, size_t len) {
     size_t wlen = 0;
-    wchar_t *wpath = utf8_to_long_wide(path_utf8, len, &wlen);
+    wchar_t *wpath = utf8_to_long_wide(path_utf8, len, 1, &wlen);
     if (!wpath) {
         return 0;
     }
@@ -302,6 +443,7 @@ typedef struct {
     size_t raw_offset;
     int raw_has_data;
     int eof;
+    int had_error;
     int first_query;
     int use_id_info;
 } WinDirCursor;
@@ -313,11 +455,12 @@ uint64_t sweepwt_win_dir_open(const uint8_t *path_utf8, size_t len, uint64_t *vo
     if (vol_out) *vol_out = 0;
     if (err_out) *err_out = SWEEPWT_ERR_OTHER;
 
-    if (get_nt_query_dir_file() == NULL) {
+    const NtApi *nt = get_nt_api();
+    if (!nt->qdf) {
         return 0;
     }
     size_t wlen = 0;
-    wchar_t *wpath = utf8_to_long_wide(path_utf8, len, &wlen);
+    wchar_t *wpath = utf8_to_long_wide(path_utf8, len, 1, &wlen);
     if (!wpath) {
         if (err_out) *err_out = SWEEPWT_ERR_VANISHED;
         return 0;
@@ -349,7 +492,6 @@ uint64_t sweepwt_win_dir_open(const uint8_t *path_utf8, size_t len, uint64_t *vo
 
     BY_HANDLE_FILE_INFORMATION bhfi;
     if (GetFileInformationByHandle(h, &bhfi)) {
-        /* Guard against TOCTOU swap to junction/symlink/mount point. */
         if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
             CloseHandle(h);
             free(wpath);
@@ -396,7 +538,7 @@ uint64_t sweepwt_win_dir_open(const uint8_t *path_utf8, size_t len, uint64_t *vo
     return (uint64_t)(uintptr_t)cur;
 }
 
-static uint64_t query_sparse_compressed_alloc(const WinDirCursor *cur, const wchar_t *name, size_t name_wchars, uint64_t fallback) {
+static uint64_t query_compressed_alloc(const WinDirCursor *cur, const wchar_t *name, size_t name_wchars, uint64_t fallback) {
     int need_sep = (cur->dir_wlen > 0 && cur->dir_wpath[cur->dir_wlen - 1] != L'\\') ? 1 : 0;
     size_t total = cur->dir_wlen + (size_t)need_sep + name_wchars;
     wchar_t stack_buf[512];
@@ -425,15 +567,84 @@ static uint64_t query_sparse_compressed_alloc(const WinDirCursor *cur, const wch
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
-/* Returns: 1 = wrote records, 0 = EOF (no more records), -1 = error. */
+/* Queries fresh EndOfFile, AllocationSize, and exact NumberOfLinks relative to the open
+ * directory handle using FILE_READ_ATTRIBUTES only (never reads file data, works on
+ * trailing dot/space/reserved names, refreshes stale hard-link sizes).
+ */
+static void query_file_standard_rel(
+    const NtApi *nt,
+    HANDLE dir_handle,
+    const wchar_t *wname,
+    ULONG name_bytes,
+    uint64_t *logical_io,
+    uint64_t *alloc_io,
+    uint64_t *nlink_out
+) {
+    *nlink_out = 1;
+    if (!nt->open_file || !nt->qif || !nt->nt_close || name_bytes == 0 || name_bytes > 65534) {
+        return;
+    }
+    SW_UNICODE_STRING uname;
+    uname.Length = (USHORT)name_bytes;
+    uname.MaximumLength = (USHORT)name_bytes;
+    uname.Buffer = (PWSTR)wname;
+
+    SW_OBJECT_ATTRIBUTES oa;
+    memset(&oa, 0, sizeof(oa));
+    oa.Length = (ULONG)sizeof(oa);
+    oa.RootDirectory = dir_handle;
+    oa.ObjectName = &uname;
+    oa.Attributes = SW_OBJ_CASE_INSENSITIVE;
+
+    HANDLE fh = NULL;
+    SW_IO_STATUS_BLOCK iosb;
+    memset(&iosb, 0, sizeof(iosb));
+    NTSTATUS st = nt->open_file(
+        &fh,
+        FILE_READ_ATTRIBUTES,
+        &oa,
+        &iosb,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        SW_FILE_OPEN_REPARSE_POINT | SW_FILE_OPEN_FOR_BACKUP
+    );
+    if (st != STATUS_SUCCESS || fh == NULL) {
+        return;
+    }
+    SW_FILE_STANDARD_INFO fsi;
+    memset(&fsi, 0, sizeof(fsi));
+    memset(&iosb, 0, sizeof(iosb));
+    st = nt->qif(fh, &iosb, &fsi, (ULONG)sizeof(fsi), SW_FileStandardInformation);
+    nt->nt_close(fh);
+    if (st == STATUS_SUCCESS) {
+        if (fsi.EndOfFile.QuadPart >= 0) {
+            *logical_io = (uint64_t)fsi.EndOfFile.QuadPart;
+        }
+        if (fsi.AllocationSize.QuadPart >= 0) {
+            *alloc_io = (uint64_t)fsi.AllocationSize.QuadPart;
+        }
+        *nlink_out = (fsi.NumberOfLinks > 0) ? (uint64_t)fsi.NumberOfLinks : 1ULL;
+    }
+}
+
+/* Record layout (48-byte header + UTF-8 name):
+ *   0..8   u64 file_id
+ *   8..16  u64 logical_size
+ *  16..24  u64 alloc_size
+ *  24..32  i64 last_used_s
+ *  32..40  u64 nlink
+ *  40..44  u32 flags
+ *  44..48  u32 name_len
+ *  48..    u8[name_len] name_utf8
+ * Returns: 1 = wrote records, 0 = clean EOF, -1 = read error (not clean EOF!).
+ */
 int32_t sweepwt_win_dir_read_chunk(uint64_t handle_val, uint8_t *out, size_t cap, uint64_t *written_out) {
     if (written_out) *written_out = 0;
     if (handle_val == 0 || out == NULL || cap < 512) {
         return -1;
     }
     WinDirCursor *cur = (WinDirCursor *)(uintptr_t)handle_val;
-    PFN_NtQueryDirectoryFile nt_qdf = get_nt_query_dir_file();
-    if (!nt_qdf) {
+    const NtApi *nt = get_nt_api();
+    if (!nt->qdf) {
         return -1;
     }
 
@@ -446,7 +657,7 @@ int32_t sweepwt_win_dir_read_chunk(uint64_t handle_val, uint8_t *out, size_t cap
             SW_IO_STATUS_BLOCK iosb;
             memset(&iosb, 0, sizeof(iosb));
             ULONG info_class = cur->use_id_info ? SW_FileIdFullDirectoryInformation : SW_FileFullDirectoryInformation;
-            NTSTATUS st = nt_qdf(
+            NTSTATUS st = nt->qdf(
                 cur->dir_handle,
                 NULL,
                 NULL,
@@ -463,7 +674,7 @@ int32_t sweepwt_win_dir_read_chunk(uint64_t handle_val, uint8_t *out, size_t cap
                 (st == STATUS_INVALID_INFO_CLASS || st == STATUS_NOT_SUPPORTED || st == STATUS_INVALID_PARAMETER)) {
                 cur->use_id_info = 0;
                 memset(&iosb, 0, sizeof(iosb));
-                st = nt_qdf(
+                st = nt->qdf(
                     cur->dir_handle,
                     NULL,
                     NULL,
@@ -478,11 +689,17 @@ int32_t sweepwt_win_dir_read_chunk(uint64_t handle_val, uint8_t *out, size_t cap
                 );
             }
             cur->first_query = 0;
-            if (st == STATUS_NO_MORE_FILES || st == STATUS_NO_SUCH_FILE || iosb.Information == 0) {
+            if (st == STATUS_NO_MORE_FILES || st == STATUS_NO_SUCH_FILE) {
                 cur->eof = 1;
                 break;
             }
-            if (st != STATUS_SUCCESS) {
+            if (st != STATUS_SUCCESS && st != STATUS_BUFFER_OVERFLOW) {
+                /* Directory read error: record error rather than treating as clean EOF. */
+                cur->had_error = 1;
+                cur->eof = 1;
+                break;
+            }
+            if (iosb.Information == 0) {
                 cur->eof = 1;
                 break;
             }
@@ -544,19 +761,19 @@ int32_t sweepwt_win_dir_read_chunk(uint64_t handle_val, uint8_t *out, size_t cap
                 }
             }
             if (u8_len > 0) {
-                size_t rec_size = 40U + (size_t)u8_len;
+                size_t rec_size = 48U + (size_t)u8_len;
                 if (out_pos + rec_size > cap) {
                     if (u8_heap) free(u8_heap);
                     if (out_pos == 0) {
-                        /* Single entry larger than caller buffer; skip safely. */
+                        cur->had_error = 1;
                     } else {
-                        /* Leave cur->raw_offset here for next read_chunk call. */
                         break;
                     }
                 } else {
                     uint32_t flags = 0;
                     uint64_t logical = (eof_size.QuadPart > 0) ? (uint64_t)eof_size.QuadPart : 0ULL;
                     uint64_t alloc = (alloc_size.QuadPart > 0) ? (uint64_t)alloc_size.QuadPart : 0ULL;
+                    uint64_t nlink = 1ULL;
                     int64_t mt = filetime_to_unix_s(last_write);
                     int64_t at = filetime_to_unix_s(last_access);
                     int64_t last_used = (at > mt) ? at : mt;
@@ -565,10 +782,10 @@ int32_t sweepwt_win_dir_read_chunk(uint64_t handle_val, uint8_t *out, size_t cap
                     int is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
                     int is_cloud = (attrs & SWEEPWT_CLOUD_MASK) != 0;
                     int cloud_tag = is_reparse && is_cloud_reparse_tag(ea_size);
+                    int wof_or_dedup = is_reparse && (ea_size == IO_REPARSE_TAG_WOF || ea_size == IO_REPARSE_TAG_DEDUP);
 
                     if (is_dir) {
                         if (is_cloud) {
-                            /* Unhydrated cloud directory: never enter or hydrate! */
                             flags = SWEEPWT_FLAG_CLOUD;
                             alloc = 0;
                         } else if (is_reparse) {
@@ -581,15 +798,17 @@ int32_t sweepwt_win_dir_read_chunk(uint64_t handle_val, uint8_t *out, size_t cap
                             flags = SWEEPWT_FLAG_DIR;
                         }
                     } else {
-                        if (is_reparse && !cloud_tag) {
+                        if (is_reparse && !cloud_tag && !wof_or_dedup) {
                             flags = SWEEPWT_FLAG_REPARSE_LINK;
                         } else if (is_cloud) {
                             flags = SWEEPWT_FLAG_FILE | SWEEPWT_FLAG_CLOUD;
                             alloc = 0;
                         } else {
                             flags = SWEEPWT_FLAG_FILE;
-                            if ((attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0) {
-                                alloc = query_sparse_compressed_alloc(cur, wname, name_wchars, alloc);
+                            /* Refresh exact nlink & non-stale logical/alloc via relative FILE_READ_ATTRIBUTES. */
+                            query_file_standard_rel(nt, cur->dir_handle, wname, name_bytes, &logical, &alloc, &nlink);
+                            if ((attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0 || wof_or_dedup) {
+                                alloc = query_compressed_alloc(cur, wname, name_wchars, alloc);
                             }
                         }
                     }
@@ -599,11 +818,14 @@ int32_t sweepwt_win_dir_read_chunk(uint64_t handle_val, uint8_t *out, size_t cap
                     put_u64_le(dst + 8, logical);
                     put_u64_le(dst + 16, alloc);
                     put_u64_le(dst + 24, (uint64_t)last_used);
-                    put_u32_le(dst + 32, flags);
-                    put_u32_le(dst + 36, (uint32_t)u8_len);
-                    memcpy(dst + 40, u8_src, (size_t)u8_len);
+                    put_u64_le(dst + 32, nlink);
+                    put_u32_le(dst + 40, flags);
+                    put_u32_le(dst + 44, (uint32_t)u8_len);
+                    memcpy(dst + 48, u8_src, (size_t)u8_len);
                     out_pos += rec_size;
                 }
+            } else {
+                cur->had_error = 1;
             }
             if (u8_heap) free(u8_heap);
         }
@@ -617,7 +839,10 @@ int32_t sweepwt_win_dir_read_chunk(uint64_t handle_val, uint8_t *out, size_t cap
     }
 
     if (written_out) *written_out = (uint64_t)out_pos;
-    return (out_pos > 0) ? 1 : 0;
+    if (out_pos > 0) {
+        return 1;
+    }
+    return cur->had_error ? -1 : 0;
 }
 
 void sweepwt_win_dir_close(uint64_t handle_val) {

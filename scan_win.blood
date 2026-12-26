@@ -5,48 +5,37 @@ priv struct PendingWinSubdir {
     pub last_used_s: i64
 }
 
-priv fn add_win_delta(
-    mut deltas: Map<u64, ArtifactDelta>,
-    id: u64,
-    logical: u64,
-    allocated: u64,
-    files: u64,
-    dirs: u64,
-    hl_deduped: u64,
-    cloud: u64,
-    last_used_s: i64,
-) {
-    if id == 0 { return }
-    let cur = deltas.lookup(id) ?? ArtifactDelta {}
-    let next_last = if last_used_s > cur.last_used_s { last_used_s } else { cur.last_used_s }
-    deltas.insert(id, ArtifactDelta {
-        logical_bytes: cur.logical_bytes + logical,
-        allocated_bytes: cur.allocated_bytes + allocated,
-        files: cur.files + files,
-        dirs: cur.dirs + dirs,
-        hardlinks_deduped: cur.hardlinks_deduped + hl_deduped,
-        cloud_placeholders: cur.cloud_placeholders + cloud,
-        last_used_s: next_last,
-    })
-}
-
 priv fn has_inner_pyvenv_win(dir_path: str) -> bool needs { PlatformSys } {
     let cfg = join_child_path(dir_path, "pyvenv.cfg")
     PlatformSys.win_exists(cfg) != 0
 }
 
-/// High-speed native Windows scanner using `NtQueryDirectoryFile(FileIdFullDirectoryInformation)`.
-/// Regular files are NEVER opened during scan. Handles >260 char paths, junctions/symlinks/mounts,
-/// hardlink dedup via (VolumeSerialNumber, FileId), sparse/compressed allocated sizes, cloud
-/// placeholders (never hydrated), and low I/O priority per worker thread.
-pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.tasks.Tasks, PlatformSys } fails { std.sys.IoError, CliError } {
+priv fn is_dot_git_bytes_ci(raw: [u8], start: u64, end: u64) -> bool {
+    if end - start != 4 { return false }
+    if raw[start] != '.' { return false }
+    let c1 = raw[start + 1]
+    let c2 = raw[start + 2]
+    let c3 = raw[start + 3]
+    (c1 == 'g' || c1 == 'G') && (c2 == 'i' || c2 == 'I') && (c3 == 't' || c3 == 'T')
+}
+
+/// High-speed native Windows scanner using `NtQueryDirectoryFile` + relative `NtOpenFile`
+/// (`FILE_READ_ATTRIBUTES` only; never reads file data or hydrates cloud placeholders).
+pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, PlatformSys } fails { std.sys.IoError, CliError } {
     let start_ns = std.perf.now_ns()
     let deadline_ns: u64 = if opts.timeout_s > 0 { start_ns + opts.timeout_s * 1_000_000_000 } else { 0 }
 
+    let seen_roots = std.SecureMap.new<FileKey, u8>()?
+    let seen_root_paths = std.SecureMap.new<str, u8>()?
+    let dedup_roots: Vec<str> = []
     let init_jobs: Vec<DirJob> = []
+    let root_buf: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+
     for r in opts.roots {
+        let written: u64 = 0
         let vol: u64 = 0
-        let rc = PlatformSys.win_stat_root(r, mut vol)
+        let fid: u64 = 0
+        let rc = PlatformSys.win_resolve_root(r, mut root_buf.slice_mut(0, 4096), mut written, mut vol, mut fid)
         if rc == 1 {
             fail CliError { message: "permission denied on root '$r'" }
         } else if rc == 2 {
@@ -54,17 +43,32 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
         } else if rc != 0 {
             fail CliError { message: "root '$r' is not a directory" }
         }
+        let resolved = if written > 0 && written <= 4096 {
+            std.text.from_utf8_lossy(root_buf.view_of()[0..written])
+        } else {
+            r.clone()
+        }
+        if fid != 0 {
+            let rk = FileKey { dev: vol, ino_lo: fid, ino_hi: 0 }
+            if seen_roots.contains(rk) { continue }
+            seen_roots.insert(rk, 1u8)
+        } else {
+            if seen_root_paths.contains_str(resolved) { continue }
+            seen_root_paths.insert(resolved.clone(), 1u8)
+        }
+        let gr = find_enclosing_git_root(resolved)
+        dedup_roots.push(resolved.clone())
         init_jobs.push(DirJob {
-            path: r.clone(),
+            path: resolved,
             root_dev: vol,
             artifact_id: 0,
             depth: 0,
             in_git: false,
+            git_root: gr,
         })
     }
 
-    let inodes = InodeTable.new()?
-    defer InodeTable.close(move inodes)
+    let hardlinks = HardlinkTable.new()?
     let work_ch = std.sync.Channel.unbounded<DirJob>()
     defer std.sync.Channel.release(move work_ch)
     let pending = std.sync.Atomic.new(init_jobs.len())
@@ -104,16 +108,21 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
             let open_err: i32 = 0
             let handle = PlatformSys.win_dir_open(job.path, mut dir_vol, mut open_err)
             if handle == 0 {
+                let was_err = false
                 if open_err == WIN_ERR_DENIED {
                     totals.access_denied_count += 1
                     totals.access_denied_paths.push(job.path.clone())
+                    was_err = true
                 } else if open_err == WIN_ERR_REPARSE {
                     totals.skipped_links += 1
                 } else if open_err == WIN_ERR_VANISHED {
                     totals.vanished += 1
                 } else {
-                    totals.access_denied_count += 1
-                    totals.access_denied_paths.push(job.path.clone())
+                    totals.read_errors += 1
+                    was_err = true
+                }
+                if job.artifact_id > 0 {
+                    add_artifact_delta(mut local_deltas, job.artifact_id, ArtifactDelta { had_error: was_err, completed_dirs: 1 })
                 }
                 if pending.fetch_sub(1, .AcqRel) == 1 {
                     std.sync.Channel.close(work_ch)
@@ -122,43 +131,52 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
             }
 
             totals.scanned_dirs += 1
-            if job.artifact_id > 0 {
-                add_win_delta(mut local_deltas, job.artifact_id, 0, 0, 0, 1, 0, 0, 0)
-            }
-
             let check_markers = job.artifact_id == 0 && !job.in_git
             let sibling_names: Vec<str> = []
             let has_py_file = false
+            let dir_has_git = false
+            let dir_had_err = false
             let pending_dirs: Vec<PendingWinSubdir> = []
 
             let dir_logical: u64 = 0
             let dir_alloc: u64 = 0
             let dir_files: u64 = 0
-            let dir_hl: u64 = 0
             let dir_cloud: u64 = 0
             let dir_max_last_s: i64 = 0
 
             loop {
                 let written: u64 = 0
                 let status = PlatformSys.win_dir_read_chunk(handle, mut chunk_buf.slice_mut(0, 65536), mut written)
-                if status <= 0 || written == 0 {
+                if status < 0 {
+                    totals.read_errors += 1
+                    dir_had_err = true
+                    break
+                }
+                if status == 0 || written == 0 {
                     break
                 }
                 let raw = chunk_buf.view_of()
                 let off: u64 = 0
-                while off + 40 <= written {
+                while off + 48 <= written {
                     let file_id = std.bytes.load_u64_le(raw, off + 0)
                     let logical = std.bytes.load_u64_le(raw, off + 8)
                     let alloc = std.bytes.load_u64_le(raw, off + 16)
                     let last_s = std.bytes.load_u64_le(raw, off + 24).to_i64()
-                    let flags = std.bytes.load_u32_le(raw, off + 32)
-                    let name_len = std.bytes.load_u32_le(raw, off + 36).to_u64()
-                    let name_start = off + 40
+                    let nlink = std.bytes.load_u64_le(raw, off + 32)
+                    let flags = std.bytes.load_u32_le(raw, off + 40)
+                    let name_len = std.bytes.load_u32_le(raw, off + 44).to_u64()
+                    let name_start = off + 48
                     let name_end = name_start + name_len
                     if name_end > written {
+                        totals.read_errors += 1
+                        dir_had_err = true
                         break
                     }
                     off = name_end
+
+                    if is_dot_git_bytes_ci(raw, name_start, name_end) {
+                        dir_has_git = true
+                    }
 
                     if check_markers {
                         let nm = std.text.from_utf8_lossy(raw[name_start..name_end])
@@ -178,7 +196,8 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
                     }
                     if (flags & WIN_FLAG_DIR) != 0 {
                         if job.depth >= MAX_DEPTH {
-                            totals.skipped_links += 1
+                            totals.depth_skipped += 1
+                            dir_had_err = true
                             continue
                         }
                         let nm = std.text.from_utf8_lossy(raw[name_start..name_end])
@@ -192,13 +211,8 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
                         if last_s > dir_max_last_s {
                             dir_max_last_s = last_s
                         }
-                        let is_dup = if file_id != 0 && file_id != 0xFFFF_FFFF_FFFF_FFFF {
-                            !inodes.claim(FileKey { dev: dir_vol, ino_lo: file_id, ino_hi: 0 })
-                        } else {
-                            false
-                        }
-                        if is_dup {
-                            dir_hl += 1
+                        if nlink > 1 && file_id != 0 && file_id != 0xFFFF_FFFF_FFFF_FFFF {
+                            hardlinks.record(FileKey { dev: dir_vol, ino_lo: file_id, ino_hi: 0 }, nlink, logical, alloc, job.artifact_id, last_s)
                         } else {
                             dir_files += 1
                             dir_logical += logical
@@ -207,7 +221,6 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
                         continue
                     }
                     if (flags & WIN_FLAG_CLOUD) != 0 {
-                        // Unhydrated cloud directory: counted, never descended
                         dir_cloud += 1
                     }
                 }
@@ -215,14 +228,12 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
 
             PlatformSys.win_dir_close(handle)
 
+            let cur_git_root = if dir_has_git && job.artifact_id == 0 { job.path.clone() } else { job.git_root.clone() }
+
             totals.scanned_files += dir_files
             totals.scanned_logical_bytes += dir_logical
             totals.scanned_allocated_bytes += dir_alloc
-            totals.hardlinks_deduped += dir_hl
             totals.cloud_placeholders += dir_cloud
-            if job.artifact_id > 0 {
-                add_win_delta(mut local_deltas, job.artifact_id, dir_logical, dir_alloc, dir_files, 0, dir_hl, dir_cloud, dir_max_last_s)
-            }
 
             let subdirs: Vec<DirJob> = []
             for pd in pending_dirs {
@@ -232,10 +243,10 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
                 if check_markers && !child_in_git && is_candidate_artifact_dir(pd.name, true) {
                     if is_inner_venv_candidate(pd.name, true) {
                         if has_inner_pyvenv_win(child_path) {
-                            child_art_id = register_artifact(artifacts_mu, child_path, "python_venv", "pyvenv.cfg", pd.last_used_s)
+                            child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: "python_venv", marker: "pyvenv.cfg", git_root: cur_git_root.clone(), init_last_used_s: pd.last_used_s })
                         }
                     } else if match_sibling_artifact(pd.name, sibling_names, has_py_file, true) is .Some(hit) {
-                        child_art_id = register_artifact(artifacts_mu, child_path, hit.kind, hit.marker, pd.last_used_s)
+                        child_art_id = register_artifact(artifacts_mu, ArtifactInit { path: child_path.clone(), kind: hit.kind, marker: hit.marker, git_root: cur_git_root.clone(), init_last_used_s: pd.last_used_s })
                     }
                 }
                 subdirs.push(DirJob {
@@ -244,6 +255,23 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
                     artifact_id: child_art_id,
                     depth: job.depth + 1,
                     in_git: child_in_git,
+                    git_root: cur_git_root.clone(),
+                })
+            }
+
+            let sub_in_same_art: u64 = if job.artifact_id > 0 { subdirs.len() } else { 0 }
+            if job.artifact_id > 0 {
+                add_artifact_delta(mut local_deltas, job.artifact_id, ArtifactDelta {
+                    logical_bytes: dir_logical,
+                    allocated_bytes: dir_alloc,
+                    files: dir_files,
+                    dirs: 1,
+                    cloud_placeholders: dir_cloud,
+                    last_used_s: dir_max_last_s,
+                    contains_git: dir_has_git,
+                    had_error: dir_had_err,
+                    enqueued_dirs: sub_in_same_art,
+                    completed_dirs: 1,
                 })
             }
 
@@ -274,8 +302,9 @@ pub fn run_scan_win(opts: ScanOpts) -> ScanReport needs { std.sys.Random, std.ta
     }
 
     let slots = std.sync.Mutex.into_inner(move artifacts_mu)
+    let hl_recs = HardlinkTable.into_records(move hardlinks)
     let timed_out = timed_out_flag.load(.Relaxed) != 0
     let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000
     let cap_top = if opts.json { opts.top } else { 0 }
-    finalize_scan_report(opts.roots, "win-ntqdf", opts.threads, elapsed_ms, timed_out, cap_top, worker_results, slots)?
+    finalize_scan_report(dedup_roots, "win-ntqdf", opts.threads, elapsed_ms, timed_out, cap_top, worker_results, mut slots, hl_recs)?
 }

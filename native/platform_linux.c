@@ -31,7 +31,6 @@ int32_t sweepwt_set_low_io_prio(void) {
         return 0;
     }
 #endif
-    /* Fallback: slightly lower CPU nice value within unprivileged range. */
     (void)setpriority(PRIO_PROCESS, 0, 10);
     return 0;
 }
@@ -41,8 +40,12 @@ int32_t sweepwt_clear_low_io_prio(void) {
 }
 
 /* Unused Windows symbol stubs (never called on Linux). */
-int32_t sweepwt_win_stat_root(const uint8_t *p, size_t n, uint64_t *vol_out) {
-    (void)p; (void)n; if (vol_out) *vol_out = 0; return -1;
+int32_t sweepwt_win_resolve_root(const uint8_t *p, size_t n, uint8_t *out, size_t cap, uint64_t *written, uint64_t *vol_out, uint64_t *fid_out) {
+    (void)p; (void)n; (void)out; (void)cap;
+    if (written) *written = 0;
+    if (vol_out) *vol_out = 0;
+    if (fid_out) *fid_out = 0;
+    return -1;
 }
 int32_t sweepwt_win_exists(const uint8_t *p, size_t n) {
     (void)p; (void)n; return 0;

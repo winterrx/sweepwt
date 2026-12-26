@@ -14,7 +14,7 @@ pub const WIN_ERR_REPARSE: i32 = 3
 pub shareable extern service PlatformSys {
     fn set_low_io_prio() -> i32 = "sweepwt_set_low_io_prio"
     fn clear_low_io_prio() -> i32 = "sweepwt_clear_low_io_prio"
-    fn win_stat_root(path: [u8], mut vol_out: u64) -> i32 = "sweepwt_win_stat_root"
+    fn win_resolve_root(path: [u8], mut out: [u8], mut written_out: u64, mut vol_out: u64, mut fid_out: u64) -> i32 = "sweepwt_win_resolve_root"
     fn win_exists(path: [u8]) -> i32 = "sweepwt_win_exists"
     fn win_dir_open(path: [u8], mut vol_out: u64, mut err_out: i32) -> u64 = "sweepwt_win_dir_open"
     fn win_dir_read_chunk(handle: u64, mut out: [u8], mut written_out: u64) -> i32 = "sweepwt_win_dir_read_chunk"
